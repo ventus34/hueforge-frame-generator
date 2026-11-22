@@ -1,122 +1,57 @@
-# 🖼️ FrameGen 3D — HueForge & Photo Frame Generator
+# FrameGen 3D
 
-An interactive web app to design, preview in 3D, and export printable STL frames for [HueForge](https://www.hueforge.com/) prints and photos.
+Design a custom 3D-printable frame for a [HueForge](https://shop.thehueforge.com/pages/about-hueforge) print, photo, or poster. Set the dimensions in millimeters, inspect the model in 3D, and download a single STL or a ZIP of parts for a larger frame.
 
+**[Open the browser app](https://ventus34.github.io/hueforge-frame-generator/)** · [Po polsku](#po-polsku)
 
-**[▶ Live Demo](https://ventus34.github.io/hueforge-frame-generator/)**
+![FrameGen 3D showing an orange rectangular frame with rounded corners on a virtual print bed, next to the size and border controls](screenshots/frame-preview.webp)
 
-![FrameGen 3D — app screenshot](screenshots/1.png)
+## Make a frame
 
----
+1. **Choose a shape and size.** Start with a rectangle or a hexagon. Pick a preset or enter the picture dimensions to 0.1 mm. For hexagons, measure between opposite flat sides.
+2. **Set the fit.** Adjust the clearance around the picture, the border width, and the overall height. The pocket depth sets how much room there is for the picture's thickness. The support shelf is the front lip that holds it in place. Single-piece rectangles also support rounded outer corners.
+3. **Check the printer bed.** Choose a preset or enter custom bed dimensions. The app checks each part's rectangular XY footprint, including a 90° rotation. Allow room for brims, skirts, clips, and margins in your slicer.
+4. **Download for slicing.** Export a binary STL for a single-piece frame. For a split frame, download all parts as a ZIP or export individual STLs.
 
-## 🌟 Features
+The 3D preview lets you orbit the model, change the filament color, and toggle the bed grid. The measurements panel shows the outer dimensions, volume, and estimated mass for solid PLA. Your slicer can estimate filament use for your print settings.
 
-- **Interactive 3D Preview** — Real-time Three.js rendering with PLA color presets, custom hex picker, OrbitControls, and a virtual print-bed grid.
-- **Blind Mounting Recesses** — Optional cylindrical recesses open from the back of the frame; their diameter is limited by the border width.
-- **Rounded Outer Corners** — Adjustable corner radius for unsplit rectangular frames.
-- **Hexagonal Frames** — Full honeycomb support for tiling prints on walls.
-- **2D Mounting Planner** — Drag-and-drop canvas for arranging Command strips (S / M / L) on the frame's back.
-- **STL Export** — Binary STL export for frames and split parts.
-- **Project Files** — Changes are saved in browser storage; import or export a versioned JSON project file.
-- **Split-Part ZIP** — Download all part STLs, assembly notes, a manifest, and the Bowtie key when needed.
-- **Printer Fit Checks** — Choose a bed preset or enter custom dimensions; checks allow a 90° rotation of each part.
-- **Live Stats** — Bounding dimensions, volume (cm³), and estimated mass for a solid PLA model.
+## Split a large frame
 
-The mounting recesses are blind cylinders, not keyhole slots: they do not have a wider chamber for a screw head and a narrow entry channel. The PLA mass estimate assumes a fully solid model and does not account for infill, walls, supports, or slicer settings. Printer fit checks use each part's XY bounding rectangle and do not include brim, skirt, clips, or slicer margins. Split frames disable corner rounding.
+Turn on **Enable frame splitting** and set the maximum part length. Choose half-lap or dovetail joints for either shape, or Bowtie joints for rectangular frames. The ZIP includes part STLs, assembly instructions, and a JSON manifest with each part's bed fit. A Bowtie ZIP also includes the key STL and the number of copies to print.
 
----
+![A frame for a 320 × 450 mm poster, split into ten gold segments that fit the selected 256 × 256 mm printer bed](screenshots/split-poster-frame.webp)
 
-## 🛠️ Tech Stack
+## Plan wall mounting
 
-| Layer | Technology |
-|-------|-----------|
-| UI | React 19, TypeScript |
-| Build | Vite 8 |
-| Styling | Vanilla CSS — custom properties, glassmorphism, CSS Grid |
-| 3D | Three.js (vanilla WebGL wrapper) |
-| Geometry & Export | Custom unindexed B-Rep buffer geometry compiler + binary STL writer |
+Use the **Mounting Planner** to position and rotate adhesive strips on the back of the frame. Choose an S, M, or L preset or enter custom strip dimensions. The planner highlights strips that extend beyond the supporting surface. Rectangular frames also support optional blind cylindrical recesses on a selected side.
 
----
+![Mounting Planner showing three adhesive strips positioned on the back of a hexagonal frame, with controls for strip size and rotation](screenshots/mounting-planner.webp)
 
-## 🚀 Getting Started
+FrameGen saves the project in your browser. Use **Export project JSON** to keep a backup or **Import project JSON** to open it on another device. The interface is available in English and Polish.
 
-### Prerequisites
+## Run locally
 
-- **Node.js** ≥ 24
-- **npm** ≥ 10
-
-### 1. Clone & install
+Requires Node.js 24 or later. The app is built with React, TypeScript, Vite, and Three.js.
 
 ```bash
 git clone https://github.com/ventus34/hueforge-frame-generator.git
 cd hueforge-frame-generator
-npm install
-```
-
-### 2. Run dev server
-
-```bash
+npm ci
 npm run dev
 ```
 
-Open [http://localhost:5173](http://localhost:5173) in your browser.
+Open [http://localhost:5173](http://localhost:5173/). Run `npm run lint`, `npm test`, and `npm run build` to check the project. The production bundle is written to `dist/`. The [GitHub Actions workflow](.github/workflows/ci.yml) runs those checks and deploys the bundle to GitHub Pages from `main` or on manual runs.
 
-### 3. Build for production
+## Po polsku
 
-```bash
-npm run build
-```
+Zaprojektuj ramkę do wydruku HueForge, zdjęcia lub plakatu. Wybierz prostokąt albo heksagon, wpisz wymiary obrazka i ustaw luz, głębokość kieszeni oraz szerokość podparcia. Wybierz rozmiar stołu drukarki i pobierz STL. Większą ramkę możesz podzielić na części i pobrać ZIP z plikami STL, instrukcją montażu i informacją o dopasowaniu części do stołu.
 
-The optimized bundle lands in `dist/`. GitHub Actions checks lint, tests, and the production build on pull requests. Pushes to `main` and manual workflow runs also deploy the result to GitHub Pages. Set the repository's Pages source to **GitHub Actions** to enable deployment.
+W **Planerze montażu** rozmieścisz rzepy lub taśmy z tyłu ramki. Projekt zapisuje się automatycznie w przeglądarce. Możesz też wyeksportować go jako JSON i wczytać na innym urządzeniu.
 
-### Quality checks
+**[Uruchom FrameGen 3D](https://ventus34.github.io/hueforge-frame-generator/)**. Polski interfejs włączysz przyciskiem **PL**.
 
-```bash
-npm run lint
-npm test
-npm run build
-```
+## License
 
-The test suite uses Node.js 24's native TypeScript support to import geometry modules directly.
-
----
-
-## 📐 Parameters Guide
-
-| Parameter | Description |
-|-----------|-------------|
-| **Picture size** | Dimensions of your HueForge print or photo |
-| **Clearance** | Gap around the print for comfortable fit (default 0.2 mm) |
-| **Border thickness** | Width of the outer frame border |
-| **Frame height** | Total Z-height of the frame |
-| **Pocket depth** | Recess depth in the back where the print sits |
-| **Support shelf** | Inner lip that holds the print and prevents it from falling forward |
-| **Corner radius** | Outer corner rounding (rectangular frames only) |
-
-Project settings are saved in this browser automatically. Use the Project controls to export a JSON backup or load a project file on another device. When frame splitting is enabled, the main download creates a ZIP with STL parts, assembly notes, a fit manifest, and a Bowtie key if the selected joint needs one.
-
----
-
-## 🇵🇱 O Projekcie
-
-Interaktywna aplikacja webowa służąca do projektowania i generowania gotowych plików STL z ramkami do wydruków HueForge oraz tradycyjnych zdjęć.
-
-**Możliwości:**
-- Podgląd 3D modelu w różnych kolorach filamentu (wbudowany próbnik + dowolny kolor HEX) na wirtualnym stole roboczym
-- Planowanie rozmieszczenia rzepów montażowych (Command strips) w interaktywnym planerze 2D
-- Dodawanie ślepych, cylindrycznych zagłębień montażowych od tyłu ramki; to nie są otwory typu keyhole
-- Automatyczny zapis w przeglądarce oraz import i eksport projektu JSON
-- Eksport podzielonej ramki jako ZIP z plikami STL, opisem montażu i manifestem dopasowania części do stołu
-- Profile wymiarów stołu drukarki i kontrola dopasowania części z obrotem o 90°
-- Generowanie i pobieranie pliku STL gotowego do druku 3D
-- Szacowana masa zakłada pełny model z PLA — nie uwzględnia wypełnienia ani ustawień slicera
-
----
-
-## 📄 License
-
-MIT © [ventus34](https://github.com/ventus34)
-
----
+[MIT](LICENSE) © [ventus34](https://github.com/ventus34)
 
 <sub>Built with assistance from Antigravity AI (Google DeepMind).</sub>
