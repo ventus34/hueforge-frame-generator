@@ -102,11 +102,9 @@ export function parseProject(input: unknown): FrameProject {
   }
   const rawParams = input.params;
   if (!isRecord(rawParams)) throw new ProjectImportError('Frame parameters are missing or invalid.');
-  const rawErrors = validateFrameParams(rawParams as unknown as FrameParams);
+  const rawErrors = validateFrameParams(rawParams, { printable: false });
   if (rawErrors.length) throw new ProjectImportError(rawErrors.join(' '));
   const params = normalizeFrameParams(rawParams);
-  const normalizedErrors = validateFrameParams(params);
-  if (normalizedErrors.length) throw new ProjectImportError(normalizedErrors.join(' '));
   const sourceKeys = Object.keys(rawParams);
   if (sourceKeys.length !== Object.keys(params).length || Object.keys(params).some((key) => params[key as keyof FrameParams] !== rawParams[key])) {
     throw new ProjectImportError('Frame parameters need normalization; please open and resave this project in a compatible version.');
@@ -149,7 +147,14 @@ export function loadProjectFromStorageResult(storage: Pick<Storage, 'getItem' | 
     const stored = storage.getItem(PROJECT_STORAGE_KEY);
     if (!stored) return { project: fallback, recoveryEncountered: false, recoverySaved: false, recoveryRaw: null, recoveryBackup: null };
     try {
-      return { project: parseProjectText(stored), recoveryEncountered: false, recoverySaved: false, recoveryRaw: null, recoveryBackup: null };
+      const project = parseProjectText(stored);
+      let recoveryBackup: string | null = null;
+      try {
+        recoveryBackup = storage.getItem(PROJECT_RECOVERY_KEY);
+      } catch {
+        // The saved project still loads if its backup is inaccessible.
+      }
+      return { project, recoveryEncountered: false, recoverySaved: false, recoveryRaw: null, recoveryBackup };
     } catch {
       let recoverySaved = false;
       let recoveryBackup: string | null = null;

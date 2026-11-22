@@ -82,6 +82,8 @@ body {
 .app-container {
   display: grid;
   grid-template-columns: 420px minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-areas: 'header viewport' 'settings viewport';
   height: 100vh;
   max-height: 100vh;
   overflow: hidden;
@@ -90,15 +92,17 @@ body {
 @media (max-width: 1024px) {
   .app-container {
     grid-template-columns: 1fr;
-    grid-template-rows: auto 1fr;
+    grid-template-rows: auto;
+    grid-template-areas: 'header' 'viewport' 'settings';
     height: auto;
     max-height: none;
-    overflow: auto;
+    overflow: visible;
   }
 }
 
 /* Sidebar / Controls Panel */
 .sidebar {
+  grid-area: settings;
   padding: 1.5rem;
   display: flex;
   flex-direction: column;
@@ -111,7 +115,7 @@ body {
 @media (max-width: 1024px) {
   .sidebar {
     height: auto;
-    max-height: 500px;
+    overflow: visible;
     border-right: none;
     border-bottom: 1px solid var(--panel-border);
   }
@@ -123,6 +127,40 @@ body {
   gap: 0.75rem;
   padding-bottom: 1rem;
   border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.app-header {
+  grid-area: header;
+  justify-content: space-between;
+  padding: 1rem 1.5rem;
+  background: #14161c;
+}
+
+.app-brand, .language-options, .frame-navigation {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.language-options button, .frame-navigation a {
+  border: 1px solid var(--panel-border);
+  border-radius: var(--border-radius-sm);
+  background: #20232c;
+  padding: 0.4rem 0.6rem;
+  color: var(--text-main);
+  font: inherit;
+  font-size: 0.8rem;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.language-options button[aria-pressed='true'] {
+  border-color: var(--color-primary);
+  color: #ffb199;
+}
+
+.frame-navigation {
+  display: none;
 }
 
 .header h1 {
@@ -382,6 +420,7 @@ input[type="checkbox"]:checked + .toggle-switch::after {
 
 /* Main Viewport Container */
 .viewport-container {
+  grid-area: viewport;
   position: relative;
   display: flex;
   flex-direction: column;
@@ -391,9 +430,18 @@ input[type="checkbox"]:checked + .toggle-switch::after {
 }
 
 @media (max-width: 1024px) {
-  .viewport-container {
-    height: auto;
-    min-height: 700px;
+  .app-header {
+    position: sticky;
+    top: 0;
+    z-index: 16;
+  }
+
+  .frame-navigation {
+    display: flex;
+  }
+
+  #frame-preview, #frame-settings {
+    scroll-margin-top: 6.5rem;
   }
 }
 
@@ -721,12 +769,7 @@ button:disabled:hover {
 }
 
 .export-errors {
-  position: absolute;
-  inset: 8rem 1rem auto;
-  z-index: 15;
-  max-height: calc(100% - 9rem);
-  overflow-y: auto;
-  padding: 1rem;
+  padding: 0.6rem 1rem;
   background: #201a19;
   border: 1px solid #ff8763;
   border-radius: var(--border-radius-sm);
@@ -736,15 +779,58 @@ button:disabled:hover {
   padding-left: 1.25rem;
 }
 
-.app-tabs {
+.preview-actions, .app-tabs {
   display: flex;
   flex-wrap: wrap;
+}
+
+.preview-actions {
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem 1rem;
+  padding-inline: 0.75rem;
+  background: #161820;
+  border-bottom: 1px solid var(--panel-border);
+}
+
+.app-tabs button {
+  background: transparent;
+  border: 0;
+  border-bottom: 3px solid transparent;
+  padding: 0.9rem 0.75rem;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 0.9rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.app-tabs button[aria-selected='true'] {
+  border-bottom-color: var(--color-primary);
+  color: var(--text-main);
+}
+
+.preview-actions .download-btn {
+  padding: 0.55rem 0.8rem;
+  font-size: 0.9rem;
+}
+
+.model-progress:not(:empty) {
+  position: absolute;
+  z-index: 12;
+  align-self: center;
+  top: 5rem;
+  padding: 0.35rem 0.55rem;
+  border-radius: var(--border-radius-sm);
+  background: #20232c;
+  font-size: 0.8rem;
+  pointer-events: none;
 }
 
 @media (max-width: 1024px) {
   .viewport-content {
     flex-basis: auto;
-    min-height: 450px;
+    min-height: clamp(320px, 58svh, 520px);
   }
 }
 
@@ -766,21 +852,32 @@ button:disabled:hover {
 @media (max-width: 640px) {
   .sidebar {
     padding: 1rem;
-    max-height: 45vh;
+  }
+
+  .app-header {
+    flex-wrap: wrap;
+    padding: 0.5rem 0.75rem;
+  }
+
+  .frame-navigation {
+    width: 100%;
   }
 
   .header h1 {
     font-size: 1.25rem;
   }
 
-  .viewport-container {
-    height: auto;
-    min-height: 650px;
+  .preview-actions {
+    padding-bottom: 0.5rem;
   }
 
-  .viewport-content {
-    flex-basis: auto;
-    min-height: 450px;
+  .preview-actions .download-btn {
+    width: 100%;
+    min-height: 44px;
+  }
+
+  .model-progress:not(:empty) {
+    top: 7rem;
   }
 
   .toolbar {

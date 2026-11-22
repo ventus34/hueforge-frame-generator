@@ -1,34 +1,28 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { FrameParams, SplitPart } from '../utils/geometry';
-import { generateSplitFrameParts, generateBowtieKeyGeometry } from '../utils/geometry';
+import { generateBowtieKeyGeometry } from '../utils/geometry';
 import { downloadSTL } from '../utils/stlExporter';
 import { TRANSLATIONS } from '../utils/translations';
 import type { Lang } from '../utils/translations';
-import { getEffectiveFrameDimensions, normalizeFrameParams, validateFrameParams } from '../utils/params';
+import { getEffectiveFrameDimensions, normalizeFrameParams } from '../utils/params';
 import { NumberInput } from './NumberInput';
 
 interface ControlPanelProps {
   params: FrameParams;
   onChange: (newParams: FrameParams) => void;
-  onDownload: () => void;
   showGrid: boolean;
   setShowGrid: (show: boolean) => void;
   lang: Lang;
-  setLang: (lang: Lang) => void;
-  cachedParts?: SplitPart[];
-  exportDisabled?: boolean;
+  splitParts: SplitPart[];
 }
 
 export const ControlPanel: React.FC<ControlPanelProps> = ({
   params,
   onChange,
-  onDownload,
   showGrid,
   setShowGrid,
   lang,
-  setLang,
-  cachedParts,
-  exportDisabled = false
+  splitParts
 }) => {
   const t = TRANSLATIONS[lang];
   const [showSchematic, setShowSchematic] = useState(false);
@@ -127,53 +121,9 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
   const dimensions = getEffectiveFrameDimensions(params);
   const maxShelfWidth = Math.max(1, Math.floor(Math.min(dimensions.pocketWidth, dimensions.pocketLength) / 2 - 2));
   const maxRadiusLimit = params.shape === 'rect' ? Math.min(params.tBorder, dimensions.outerWidth / 2, dimensions.outerLength / 2) : 0;
-  const validationErrors = validateFrameParams(params);
-  const exportBlocked = exportDisabled || validationErrors.length > 0;
-  const splitParts = cachedParts ?? (validationErrors.length === 0 && params.splitEnabled ? generateSplitFrameParts(params) : []);
 
   return (
-    <div className="sidebar glass-panel">
-      <div className="header" style={{ display: 'flex', justifyContent: 'space-between', width: '100%', alignItems: 'center' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-          <span className="logo-icon">🖼️</span>
-          <h1>{t.title}</h1>
-        </div>
-        <div style={{ display: 'flex', gap: '0.25rem', background: 'rgba(255,255,255,0.05)', padding: '2px', borderRadius: '4px', border: '1px solid rgba(255,255,255,0.08)' }}>
-          <button
-            onClick={() => setLang('pl')}
-            style={{
-              padding: '2px 6px',
-              fontSize: '0.75rem',
-              fontWeight: 600,
-              background: lang === 'pl' ? 'var(--color-primary)' : 'none',
-              border: 'none',
-              borderRadius: '3px',
-              color: '#fff',
-              cursor: 'pointer',
-              outline: 'none'
-            }}
-          >
-            PL
-          </button>
-          <button
-            onClick={() => setLang('en')}
-            style={{
-              padding: '2px 6px',
-              fontSize: '0.75rem',
-              fontWeight: 600,
-              background: lang === 'en' ? 'var(--color-primary)' : 'none',
-              border: 'none',
-              borderRadius: '3px',
-              color: '#fff',
-              cursor: 'pointer',
-              outline: 'none'
-            }}
-          >
-            EN
-          </button>
-        </div>
-      </div>
-
+    <section id="frame-settings" className="sidebar glass-panel" tabIndex={-1}>
       <div className="control-group">
         
         {/* Preset Templates */}
@@ -679,7 +629,6 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
                       key={part.name}
                       type="button"
                       className="preset-btn"
-                      disabled={exportBlocked}
                       style={{ width: '100%', padding: '0.4rem', fontSize: '0.8rem', justifyContent: 'space-between', display: 'flex', alignItems: 'center' }}
                       onClick={() => {
                         const prefix = lang === 'en' ? 'part' : 'czesc';
@@ -691,11 +640,10 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
                       <span>💾</span>
                     </button>
                   ))}
-                  {params.jointType === 'bowtie' && (
+                  {params.jointType === 'bowtie' && splitParts.length > 0 && (
                     <button
                       type="button"
                       className="preset-btn"
-                      disabled={exportBlocked}
                       style={{ width: '100%', padding: '0.4rem', fontSize: '0.8rem', justifyContent: 'space-between', display: 'flex', alignItems: 'center', borderColor: 'var(--color-primary)', color: 'var(--color-primary-hover)' }}
                       onClick={() => {
                         const keyGeom = generateBowtieKeyGeometry(params);
@@ -726,27 +674,6 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
             <div className="toggle-switch"></div>
           </label>
         </div>
-
-        {validationErrors.length > 0 && (
-          <div role="alert" style={{ marginTop: '0.75rem', color: 'var(--color-primary-hover)', fontSize: '0.8rem', lineHeight: '1.4' }}>
-            <p>{lang === 'pl' ? 'Popraw parametry przed eksportem:' : 'Correct these parameters before exporting:'}</p>
-            <ul style={{ marginTop: '0.25rem', paddingLeft: '1.25rem' }}>
-              {validationErrors.map((error) => (
-                <li key={error}>
-                  {lang === 'pl' && error.startsWith('The selected hanger side has no safe split seam')
-                    ? 'Po tej stronie ramy nie ma bezpiecznego miejsca podziału między narożnymi złączami motylkowymi. Zwiększ jej wymiar, zmniejsz średnicę lub liczbę otworów albo wybierz inne złącze.'
-                    : error}
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
-
-        <button className="download-btn" onClick={onDownload} disabled={exportBlocked}>
-          {params.splitEnabled
-            ? (lang === 'pl' ? 'Pobierz wszystkie części (ZIP)' : 'Download all parts (ZIP)')
-            : t.downloadStl}
-        </button>
 
         <button 
           type="button"
@@ -832,6 +759,6 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
           </div>
         </div>
       )}
-    </div>
+    </section>
   );
 };

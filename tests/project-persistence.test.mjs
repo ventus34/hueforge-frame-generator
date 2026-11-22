@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { DEFAULT_PARAMS } from '../src/utils/params.ts';
+import { DEFAULT_PARAMS, validateFrameParams } from '../src/utils/params.ts';
 import {
   loadProjectFromStorage,
   loadProjectFromStorageResult,
@@ -48,6 +48,24 @@ test('project import rejects unknown schema, invalid frame parameters and invali
   const invalidPrinter = baseProject();
   invalidPrinter.printer = { profileId: 'bambu-256', name: 'Other size', bedX: 210, bedY: 220 };
   assert.throws(() => parseProject(invalidPrinter), /profile and bed/);
+});
+
+test('an editable project with a printability error survives autosave and JSON import', () => {
+  const draft = baseProject();
+  Object.assign(draft.params, { wPic: 187.4, tBorder: 4, hangerEnabled: true });
+  assert.match(validateFrameParams(draft.params).join(' '), /Increase border thickness/);
+  assert.deepEqual(parseProjectText(JSON.stringify(draft)), draft);
+
+  const data = new Map([[PROJECT_RECOVERY_KEY, JSON.stringify(draft)]]);
+  const storage = {
+    getItem: (key) => data.get(key) ?? null,
+    setItem: (key, value) => data.set(key, value)
+  };
+  assert.equal(saveProjectToStorage(storage, draft), true);
+  const loaded = loadProjectFromStorageResult(storage, baseProject());
+  assert.deepEqual(loaded.project, draft);
+  assert.equal(loaded.recoveryEncountered, false);
+  assert.equal(loaded.recoveryBackup, JSON.stringify(draft));
 });
 
 test('project import bounds strip count and strip dimensions', () => {

@@ -90,14 +90,30 @@ function makeBedGrid(bedSize: { x: number; y: number }) {
   return group;
 }
 
-function getRequiredCameraDistance(camera: THREE.PerspectiveCamera, bounds: { width: number; depth: number; height: number }) {
+function getRequiredCameraDistance(
+  camera: THREE.PerspectiveCamera,
+  bounds: { width: number; depth: number; height: number },
+  direction: THREE.Vector3
+) {
   const tanVertical = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
   const tanHorizontal = tanVertical * Math.max(camera.aspect, 0.01);
-  return 1.25 * Math.max(
-    bounds.width / (2 * tanHorizontal),
-    bounds.depth / (2 * tanHorizontal),
-    bounds.height / (2 * tanVertical)
-  );
+  const back = direction.clone().normalize();
+  const right = new THREE.Vector3().crossVectors(camera.up, back).normalize();
+  if (right.lengthSq() === 0) right.set(1, 0, 0);
+  const up = new THREE.Vector3().crossVectors(back, right);
+  const corner = new THREE.Vector3();
+  let distance = 0;
+  // Perspective makes corners closer to the camera occupy more of the viewport.
+  for (const x of [-bounds.width / 2, bounds.width / 2]) {
+    for (const y of [-bounds.height / 2, bounds.height / 2]) {
+      for (const z of [-bounds.depth / 2, bounds.depth / 2]) {
+        corner.set(x, y, z);
+        const projected = Math.max(Math.abs(corner.dot(right)) / tanHorizontal, Math.abs(corner.dot(up)) / tanVertical);
+        distance = Math.max(distance, corner.dot(back) + projected * 1.15);
+      }
+    }
+  }
+  return distance;
 }
 
 export const ThreePreview: React.FC<ThreePreviewProps> = ({
@@ -191,11 +207,11 @@ export const ThreePreview: React.FC<ThreePreviewProps> = ({
         height = nextHeight;
         cameraRef.current.aspect = width / height;
         cameraRef.current.updateProjectionMatrix();
-        const requiredDistance = getRequiredCameraDistance(cameraRef.current, fitBoundsRef.current);
         if (controls) {
           const offset = cameraRef.current.position.clone().sub(controls.target);
+          if (offset.lengthSq() < 1e-12) offset.set(0.45, 0.56, 0.69);
+          const requiredDistance = getRequiredCameraDistance(cameraRef.current, fitBoundsRef.current, offset);
           if (offset.length() < requiredDistance) {
-            if (offset.lengthSq() < 1e-12) offset.set(0.45, 0.56, 0.69);
             offset.normalize().multiplyScalar(requiredDistance);
             cameraRef.current.position.copy(controls.target).add(offset);
             controls.update();
@@ -466,13 +482,11 @@ export const ThreePreview: React.FC<ThreePreviewProps> = ({
       depth: Math.max(frameDepth, safeBedDepth),
       height: params.height
     };
-    const requiredDistance = getRequiredCameraDistance(camera, fitBoundsRef.current);
     const offset = camera.position.clone().sub(controls.target);
     const currentDistance = offset.length();
+    if (!didAutoFrameRef.current || currentDistance < 1e-6) offset.set(0.45, 0.56, 0.69);
+    const requiredDistance = getRequiredCameraDistance(camera, fitBoundsRef.current, offset);
     if (!didAutoFrameRef.current || currentDistance < requiredDistance) {
-      if (!didAutoFrameRef.current || currentDistance < 1e-6) {
-        offset.set(0.45, 0.56, 0.69);
-      }
       offset.normalize().multiplyScalar(Math.max(currentDistance, requiredDistance));
       camera.position.copy(controls.target).add(offset);
     }
@@ -523,7 +537,8 @@ export const ThreePreview: React.FC<ThreePreviewProps> = ({
         });
         const tapeMesh = new THREE.Mesh(tapeGeometry, tapeMaterial);
         tapeMesh.position.set(strip.x, backY, -strip.y);
-        tapeMesh.rotation.y = -(strip.angle * Math.PI) / 180;
+        // Model XY maps to world X/-Z after rotating the frame onto the bed.
+        tapeMesh.rotation.y = (strip.angle * Math.PI) / 180;
         scene.add(tapeMesh);
         tapeMeshesRef.current.push(tapeMesh);
       });

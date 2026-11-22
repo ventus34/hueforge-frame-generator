@@ -1,5 +1,8 @@
 import type { FrameParams } from './geometry';
-import { planSafeSplitBoundaries } from './splitSeams.ts';
+import { bowtieCornerIntersectsBore, getBowtieJointLayout, planSafeSplitBoundaries } from './splitSeams.ts';
+
+export const BOWTIE_BORE_COLLISION = 'A mounting recess intersects a bowtie corner pocket. Reduce the recess diameter or count, lengthen that side, or choose a different joint.';
+export const SPLIT_CORNER_TOO_LONG = 'The corners do not fit within the maximum part length. Increase that limit or reduce the border or support shelf width.';
 
 export const DEFAULT_PARAMS: FrameParams = {
   shape: 'rect',
@@ -152,7 +155,7 @@ export function normalizeFrameParams(input: unknown): FrameParams {
   };
 }
 
-export function validateFrameParams(params: unknown): string[] {
+export function validateFrameParams(params: unknown, { printable = true } = {}): string[] {
   if (!isRecord(params)) return ['Parameters must be an object.'];
 
   const values = params;
@@ -201,10 +204,10 @@ export function validateFrameParams(params: unknown): string[] {
   if (typeof values.hangerEnabled !== 'boolean') errors.push('hangerEnabled must be a boolean.');
   if (typeof values.splitEnabled !== 'boolean') errors.push('splitEnabled must be a boolean.');
   if (shape === 'hex' && values.hangerEnabled === true) errors.push('Hanger holes are available only for rectangular frames.');
-  if (values.hangerEnabled === true && Number.isFinite(values.tBorder) && (values.tBorder as number) <= 4) {
+  if (printable && values.hangerEnabled === true && Number.isFinite(values.tBorder) && (values.tBorder as number) <= 4) {
     errors.push('Increase border thickness above 4 mm to create hanger holes.');
   }
-  if (values.hangerEnabled === true && Number.isFinite(values.height) && (values.height as number) <= 4) {
+  if (printable && values.hangerEnabled === true && Number.isFinite(values.height) && (values.height as number) <= 4) {
     errors.push('Increase frame height above 4 mm to create hanger holes.');
   }
   if (shape === 'hex' && values.jointType === 'bowtie') errors.push('Bowtie joints are available only for rectangular frames.');
@@ -243,41 +246,40 @@ export function validateFrameParams(params: unknown): string[] {
     }
   }
 
-  if (shape === 'rect'
-    && values.splitEnabled === true
-    && values.jointType === 'bowtie'
-    && values.hangerEnabled === true
-    && Number.isFinite(values.wPic)
-    && Number.isFinite(values.lPic)
-    && Number.isFinite(values.clearance)
-    && Number.isFinite(values.tBorder)
-    && Number.isFinite(values.sShelf)
-    && Number.isFinite(values.hangerDiameter)
-    && Number.isFinite(values.maxPartLength)
-    && (values.hangerSide === 'top' || values.hangerSide === 'bottom' || values.hangerSide === 'left' || values.hangerSide === 'right')
-    && (values.hangerCount === 1 || values.hangerCount === 2)) {
+  if (!printable || errors.length > 0 || !paramsTyped.splitEnabled) return errors;
+
+  const width = paramsTyped.tBorder + paramsTyped.sShelf;
+  const bowtie = paramsTyped.jointType === 'bowtie' ? getBowtieJointLayout(width) : null;
+  const miterReach = shape === 'hex' ? width / Math.sqrt(3) : width;
+  const maxBowtieSpan = paramsTyped.maxPartLength - 0.25;
+  if (miterReach > paramsTyped.maxPartLength || (bowtie && bowtie.cornerClearance > maxBowtieSpan)) {
+    errors.push(SPLIT_CORNER_TOO_LONG);
+    return errors;
+  }
+
+  if (bowtie && paramsTyped.hangerEnabled) {
     const dimensions = getEffectiveFrameDimensions(paramsTyped);
-    const pocketMin = Math.min(dimensions.pocketWidth, dimensions.pocketLength);
-    const maxShelf = pocketMin / 2 - 2;
-    const actualShelf = Math.min(values.sShelf as number, maxShelf);
-    const railLength = values.hangerSide === 'top' || values.hangerSide === 'bottom'
+    const railLength = paramsTyped.hangerSide === 'top' || paramsTyped.hangerSide === 'bottom'
       ? dimensions.outerWidth
       : dimensions.outerLength;
-    const hangerCenters = values.hangerCount === 1
+    const hangerCenters = paramsTyped.hangerCount === 1
       ? [railLength / 2]
       : [railLength / 3, 2 * railLength / 3];
-    const W = (values.tBorder as number) + actualShelf;
-    const L_bowtie = Math.max(4, Math.min(20, (W - 2) * 1.4 * 0.6));
-    const hangerRadius = Math.max(0, Math.min(values.hangerDiameter as number, (values.tBorder as number) - 2) / 2);
+    const hangerRadius = Math.min(paramsTyped.hangerDiameter, paramsTyped.tBorder - 2) / 2;
+    if (bowtieCornerIntersectsBore(width, hangerCenters[0], paramsTyped.tBorder / 2, hangerRadius)) {
+      errors.push(BOWTIE_BORE_COLLISION);
+      return errors;
+    }
     const seamPlan = planSafeSplitBoundaries({
       length: railLength,
-      maxPartLength: values.maxPartLength as number,
-      maxNominalSpan: (values.maxPartLength as number) - 0.25,
+      maxPartLength: paramsTyped.maxPartLength,
+      maxNominalSpan: maxBowtieSpan,
       keepouts: hangerCenters,
-      seamClearance: hangerRadius + L_bowtie / 2 + 1,
-      cornerClearance: W + 0.5
+      seamClearance: hangerRadius + bowtie.length / 2 + 1,
+      cornerClearance: bowtie.cornerClearance,
+      minimumJointSpan: bowtie.minimumJointSpan
     });
-    if (seamPlan.hangerAndCornerBlocked && seamPlan.plans.every(plan => plan === null)) {
+    if (seamPlan.hangerAndCornerBlocked && !seamPlan.boundaries) {
       errors.push('The selected hanger side has no safe split seam between the bowtie corner joints. Increase that frame dimension, reduce hanger diameter or count, or choose a different joint.');
     }
   }

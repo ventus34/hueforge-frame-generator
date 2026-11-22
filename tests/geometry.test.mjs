@@ -3,7 +3,8 @@ import test from 'node:test';
 import {
   calculateFrameVolume,
   generateFrameGeometry,
-  generateSplitFrameParts
+  generateSplitFrameParts,
+  getBowtieDims
 } from '../src/utils/geometry.ts';
 import { DEFAULT_PARAMS, normalizeFrameParams } from '../src/utils/params.ts';
 
@@ -172,6 +173,28 @@ test('split rails remain closed around all supported joints and hanger seams sta
           `${part.name} must include its joint extents in the maximum length`
         );
       }
+    }
+  }
+});
+
+test('Bowtie mortises remain closed across a wider support shelf', () => {
+  const frameParams = params({ splitEnabled: true, jointType: 'bowtie', sShelf: 15 });
+  const parts = generateSplitFrameParts(frameParams);
+  const { L_bowtie, wEnds, wNeck, dBowtie } = getBowtieDims(23, frameParams.height);
+  const volumePerMortise = L_bowtie * (wEnds + wNeck) / 2 * dBowtie;
+  const partVolume = parts.reduce((total, part) => total + assertClosed(part, part.name).signedVolume, 0);
+  assert.equal(parts.length, 8);
+  assert.ok(Math.abs(partVolume - (calculateFrameVolume(frameParams) - parts.length * volumePerMortise)) < 0.05);
+});
+
+test('rails within the length limit use one mitered piece per side', () => {
+  for (const jointType of ['half-lap', 'dovetail', 'bowtie']) {
+    const frameParams = params({ splitEnabled: true, jointType, wPic: 180, lPic: 180, maxPartLength: 200 });
+    const parts = generateSplitFrameParts(frameParams);
+    assert.deepEqual(parts.map(({ name }) => name), ['Top', 'Bottom', 'Left', 'Right']);
+    for (const part of parts) {
+      assertClosed(part, part.name);
+      assert.ok(Math.abs(splitPartLongitudinalSpan(part, 'rect') - 196.4) < 1e-3);
     }
   }
 });

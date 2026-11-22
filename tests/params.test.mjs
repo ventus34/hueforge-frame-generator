@@ -123,3 +123,20 @@ test('validation rejects a split bowtie rail when hanger clearance consumes ever
   const feasible = { ...infeasible, wPic: 300, maxPartLength: 200 };
   assert.ok(!validateFrameParams(feasible).some((error) => error.includes('no safe split seam between the bowtie corner joints')));
 });
+
+test('Bowtie validation rejects a bore crossing a corner mortise', () => {
+  const params = {
+    ...DEFAULT_PARAMS,
+    wPic: 50,
+    lPic: 60,
+    tBorder: 15,
+    sShelf: 12,
+    hangerEnabled: true,
+    hangerCount: 2,
+    hangerDiameter: 15,
+    splitEnabled: true,
+    jointType: 'bowtie'
+  };
+  assert.match(validateFrameParams(params).join(' '), /recess intersects a bowtie corner pocket/);
+  assert.deepEqual(validateFrameParams({ ...params, hangerCount: 1 }), []);
+});

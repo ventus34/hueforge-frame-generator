@@ -1,7 +1,7 @@
 import { ShapeUtils } from 'three/src/extras/ShapeUtils.js';
 import { Vector2 } from 'three/src/math/Vector2.js';
 import { getEffectiveFrameDimensions, validateFrameParams } from './params.ts';
-import { planSafeSplitBoundaries } from './splitSeams.ts';
+import { getBowtieJointLayout, getBowtieMortiseContour, planSafeSplitBoundaries } from './splitSeams.ts';
 
 export interface FrameParams {
   shape: 'rect' | 'hex';      // Frame shape: 'rect' or 'hex'
@@ -718,9 +718,7 @@ export interface SplitPart {
 }
 
 export function getBowtieDims(W: number, H: number, maxDepth = Number.POSITIVE_INFINITY) {
-  const max_sum = (W - 2) * 1.4;
-  const L_bowtie = Math.max(4, Math.min(20, max_sum * 0.6));
-  const wEnds = Math.max(1.5, Math.min(12, max_sum * 0.4));
+  const { length: L_bowtie, endWidth: wEnds } = getBowtieJointLayout(W);
   const wNeck = wEnds / 2;
   const dBowtie = Math.max(0.2, Math.min(4.0, Math.max(0.2, H / 2 - 1), H - 2, maxDepth));
   return { L_bowtie, wEnds, wNeck, dBowtie };
@@ -871,7 +869,7 @@ function orientTriangleMesh(positions: ArrayLike<number>): {
 
   const adjacency: Neighbor[][] = Array.from({ length: triangleCount }, () => []);
   for (const uses of edges.values()) {
-    if (uses.length !== 2) continue;
+    if (uses.length !== 2) throw new RangeError('Generated geometry contains an open edge.');
     const [first, second] = uses;
     const sameDirection = first.direction === second.direction;
     adjacency[first.triangle].push({ triangle: second.triangle, sameDirection });
@@ -1292,7 +1290,7 @@ function getSegmentLongitudinalSpan(positions: number[]): number {
   return max - min;
 }
 
-function createSafeSegmentBoundaries(
+function generateSafeRailSegments(
   length: number,
   params: FrameParams,
   W: number,
@@ -1301,7 +1299,7 @@ function createSafeSegmentBoundaries(
   wOut: number,
   lOut: number,
   hex = false
-): number[] {
+): Array<{ positions: number[]; normals: number[] }> {
   const effectiveJoint = hex && params.jointType === 'bowtie' ? 'half-lap' : params.jointType;
   const jointAllowance = effectiveJoint === 'half-lap' ? 7.5 : effectiveJoint === 'dovetail' ? 8.25 : 0;
   const maxNominalSpan = params.maxPartLength - jointAllowance - 0.25;
@@ -1318,26 +1316,28 @@ function createSafeSegmentBoundaries(
       : getBowtieDims(W, params.height).L_bowtie / 2;
   const seamClearance = hangerRadius + jointDepth + 1;
   const keepouts = localHangers.map(({ u }) => u);
-  const cornerClearance = !hex && params.jointType === 'bowtie' ? W + 0.5 : 0;
+  const { cornerClearance, minimumJointSpan } = effectiveJoint === 'bowtie'
+    ? getBowtieJointLayout(W)
+    : { cornerClearance: 0, minimumJointSpan: 0 };
+  let meshes: Array<{ positions: number[]; normals: number[] }> = [];
   const seamPlan = planSafeSplitBoundaries({
     length,
     maxPartLength: params.maxPartLength,
     maxNominalSpan,
     keepouts,
     seamClearance,
-    cornerClearance
-  });
-
-  for (const boundaries of seamPlan.plans) {
-    if (!boundaries) continue;
+    cornerClearance,
+    minimumJointSpan
+  }, (boundaries) => {
     const count = boundaries.length - 1;
-    const actualFits = boundaries.slice(1).every((end, index) => {
+    const candidate = [];
+    for (let index = 0; index < count; index++) {
       const [startJoint, endJoint] = segmentJointTypes(params, index, count, hex);
       const mesh = generateSegmentMesh(
         params,
         W,
         boundaries[index],
-        end,
+        boundaries[index + 1],
         startJoint,
         endJoint,
         side,
@@ -1345,12 +1345,15 @@ function createSafeSegmentBoundaries(
         wOut,
         lOut
       );
-      return getSegmentLongitudinalSpan(mesh.positions) <= params.maxPartLength + 1e-5;
-    });
-    if (actualFits) return boundaries;
-  }
+      if (getSegmentLongitudinalSpan(mesh.positions) > params.maxPartLength + 1e-5) return false;
+      candidate.push(mesh);
+    }
+    meshes = candidate;
+    return true;
+  });
 
-  if (seamPlan.hangerAndCornerBlocked && seamPlan.plans.every(plan => plan === null)) {
+  if (seamPlan.boundaries) return meshes;
+  if (seamPlan.hangerAndCornerBlocked) {
     throw new RangeError('The selected hanger side has no safe split seam between the bowtie corner joints. Increase that frame dimension, reduce hanger diameter or count, or choose a different joint.');
   }
   throw new RangeError('Unable to split the frame into parts within the requested maximum length.');
@@ -1382,10 +1385,10 @@ export function generateSplitFrameParts(params: FrameParams): SplitPart[] {
 
     const parts: SplitPart[] = [];
     const centers = hangerCenters(params);
-    const boundaries = createSafeSegmentBoundaries(
+    const segments = generateSafeRailSegments(
       L, params, W, centers, 'top', wOut, wOut, true
     );
-    const N = boundaries.length - 1;
+    const N = segments.length;
 
     for (let sideIdx = 0; sideIdx < 6; sideIdx++) {
       const nextIdx = (sideIdx + 1) % 6;
@@ -1399,13 +1402,7 @@ export function generateSplitFrameParts(params: FrameParams): SplitPart[] {
       const dir_v = [-dir_u[1], dir_u[0]];
 
       for (let i = 0; i < N; i++) {
-        const u1 = boundaries[i];
-        const u2 = boundaries[i + 1];
-        const [startJoint, endJoint] = segmentJointTypes(params, i, N, true);
-
-        const segmentMesh = generateSegmentMesh(
-          params, W, u1, u2, startJoint, endJoint, 'top', centers, L, wOut
-        );
+        const segmentMesh = segments[i];
 
         const positions = new Float32Array(segmentMesh.positions.length);
         const normals = new Float32Array(segmentMesh.normals.length);
@@ -1482,17 +1479,11 @@ export function generateSplitFrameParts(params: FrameParams): SplitPart[] {
   ];
 
   sides.forEach(({ side, L }) => {
-    const boundaries = createSafeSegmentBoundaries(L, params, W, centers, side, wOut, lOut);
-    const N = boundaries.length - 1;
+    const segments = generateSafeRailSegments(L, params, W, centers, side, wOut, lOut);
+    const N = segments.length;
 
     for (let i = 0; i < N; i++) {
-      const u1 = boundaries[i];
-      const u2 = boundaries[i + 1];
-      const [startJoint, endJoint] = segmentJointTypes(params, i, N);
-
-      const segmentMesh = generateSegmentMesh(
-        params, W, u1, u2, startJoint, endJoint, side, centers, wOut, lOut
-      );
+      const segmentMesh = segments[i];
 
       const globalMesh = transformLocalToGlobal(segmentMesh.positions, segmentMesh.normals, side, L, wOut, lOut);
 
@@ -1536,6 +1527,54 @@ function mapHangerCentersToRail(
   });
 }
 
+function generateBowtieSegment(
+  params: FrameParams,
+  width: number,
+  u1: number,
+  u2: number,
+  startMiter: boolean,
+  endMiter: boolean,
+  hangers: Array<{ u: number; v: number }>
+) {
+  type Point2 = [number, number];
+  const shelfHeight = params.height - params.dPocket;
+  const { dBowtie } = getBowtieDims(width, params.height, shelfHeight - 0.5);
+  const diameter = Math.min(params.hangerDiameter, params.tBorder - 2);
+  const positions: number[] = [];
+  const normals: number[] = [];
+
+  const start = (y: number): Point2 => [u1 + (startMiter ? y : 0), y];
+  const end = (y: number): Point2 => [u2 - (endMiter ? y : 0), y];
+  const railContour = (low: number, high: number): Point2[] => [start(low), end(low), end(high), start(high)];
+
+  const addWalls = (contour: Point2[], low: number, high: number) => {
+    for (const [index, [x1, y1]] of contour.entries()) {
+      const [x2, y2] = contour[(index + 1) % contour.length];
+      const length = Math.hypot(x2 - x1, y2 - y1);
+      addFace(positions, normals, [x1, y1, low], [x2, y2, low], [x2, y2, high], [x1, y1, high],
+        [(y2 - y1) / length, (x1 - x2) / length, 0]);
+    }
+  };
+
+  const startPocket = getBowtieMortiseContour(width, u1, 1, startMiter);
+  const endPocket = getBowtieMortiseContour(width, u2, -1, endMiter);
+  const bedContour = [start(0), end(0), ...endPocket, end(width), start(width), ...startPocket.toReversed()];
+  const boreContours = hangers.map(({ u, v }) => getCirclePolygon(u, v, diameter));
+  addPolygonFaceWithHoles(positions, normals, bedContour, boreContours, 0, [0, 0, -1]);
+  addWalls(bedContour, 0, dBowtie);
+  addPolygonFaceWithHoles(positions, normals, startPocket, [], dBowtie, [0, 0, -1]);
+  addPolygonFaceWithHoles(positions, normals, endPocket, [], dBowtie, [0, 0, -1]);
+  addWalls(railContour(0, width), dBowtie, shelfHeight);
+  addPolygonFaceWithHoles(positions, normals, railContour(params.tBorder, width), [], shelfHeight, [0, 0, 1]);
+  addWalls(railContour(0, params.tBorder), shelfHeight, params.height);
+  addPolygonFaceWithHoles(positions, normals, railContour(0, params.tBorder), [], params.height, [0, 0, 1]);
+
+  for (const { u, v } of hangers) {
+    addCylindricalHole(positions, normals, u, v, diameter, Math.min(params.height - 2, 8), 0, true);
+  }
+  return conformTriangleMesh(positions, normals);
+}
+
 // Generate the local coordinates mesh for a single rail segment
 function generateSegmentMesh(
   params: FrameParams,
@@ -1562,7 +1601,6 @@ function generateSegmentMesh(
     : Math.min(H / 2, hShelf);
   const tBorder = params.tBorder;
   const L_lap = 15;
-  const { L_bowtie, wEnds, wNeck, dBowtie } = getBowtieDims(W, H, params.height - params.dPocket - 0.5);
   const L_dove = 8;
   const hangerDiameter = Math.min(params.hangerDiameter, tBorder - 2);
   const localHangers = params.hangerEnabled && side === params.hangerSide
@@ -1572,103 +1610,8 @@ function generateSegmentMesh(
     : [];
   const segmentHangers = localHangers.filter(({ u }) => u >= u1 && u < u2);
 
-  const hasBowtieStart = startJoint === 'flat-bowtie' || startJoint === 'miter-bowtie';
-  const hasBowtieEnd = endJoint === 'flat-bowtie' || endJoint === 'miter-bowtie';
-
-  const Y_set = new Set<number>([0, tBorder, W]);
-  for (const hanger of segmentHangers) {
-    for (const point of getCirclePolygon(hanger.u, hanger.v, hangerDiameter)) Y_set.add(point[1]);
-  }
-  const addPocketSplits = (jointTypeStr: string) => {
-    if (jointTypeStr === 'flat-bowtie') {
-      const y1 = W / 2 - wEnds / 2;
-      const y2 = W / 2 - wNeck / 2;
-      const y3 = W / 2 + wNeck / 2;
-      const y4 = W / 2 + wEnds / 2;
-      Y_set.add(y1);
-      Y_set.add(y2);
-      Y_set.add(y3);
-      Y_set.add(y4);
-    } else if (jointTypeStr === 'miter-bowtie') {
-      const C_y = W / 2;
-      const cos45 = 1 / Math.sqrt(2);
-      const dy_neck = (wNeck / 2) * cos45;
-      const dy_ends = (wEnds / 2) * cos45;
-      const dy_perp = (L_bowtie / 2) * cos45;
-
-      const y1_pocket = C_y - dy_perp - dy_ends;
-      const y2_pocket = C_y - dy_perp + dy_ends;
-      const y3_pocket = W - y2_pocket;
-      const y4_pocket = W - y1_pocket;
-      const y_c0 = C_y - dy_neck;
-      const y_c1 = C_y + dy_neck;
-
-      Y_set.add(y1_pocket);
-      Y_set.add(y2_pocket);
-      Y_set.add(y_c0);
-      Y_set.add(y_c1);
-      Y_set.add(y3_pocket);
-      Y_set.add(y4_pocket);
-    }
-  };
-
-  if (hasBowtieStart) addPocketSplits(startJoint);
-  if (hasBowtieEnd) addPocketSplits(endJoint);
-
-  const Y_splits = Array.from(Y_set).sort((a, b) => a - b);
-
-  interface SlantedSplit {
-    uAtY: (y: number) => number;
-    isBowtie?: boolean;
-  }
-
-  const splitsList: SlantedSplit[] = [];
-  if (startJoint.startsWith('half-lap-')) {
-    const uVal = u1 + L_lap / 2;
-    splitsList.push({ uAtY: () => uVal });
-  }
-  if (endJoint.startsWith('half-lap-')) {
-    const uVal = u2 - L_lap / 2;
-    splitsList.push({ uAtY: () => uVal });
-  }
-
   if (params.jointType === 'bowtie') {
-    const C_y = W / 2;
-    const cos45 = 1 / Math.sqrt(2);
-    const dy_perp = (L_bowtie / 2) * cos45;
-    const dy_ends = (wEnds / 2) * cos45;
-    const c3_y = C_y - dy_perp - dy_ends;
-
-    if (hasBowtieStart) {
-      if (startJoint === 'flat-bowtie') {
-        const uVal = u1 + L_bowtie / 2;
-        splitsList.push({ uAtY: () => uVal, isBowtie: true });
-      } else if (startJoint === 'miter-bowtie') {
-        const C_u = u1 + W / 2;
-        const dx_ends = (wEnds / 2) * cos45;
-        const dx_perp = (L_bowtie / 2) * cos45;
-        const c3_x = C_u + dx_perp - dx_ends;
-        splitsList.push({
-          uAtY: (y) => c3_x + (y - c3_y) * miterFactor,
-          isBowtie: true
-        });
-      }
-    }
-    if (hasBowtieEnd) {
-      if (endJoint === 'flat-bowtie') {
-        const uVal = u2 - L_bowtie / 2;
-        splitsList.push({ uAtY: () => uVal, isBowtie: true });
-      } else if (endJoint === 'miter-bowtie') {
-        const C_u = u2 - W / 2;
-        const dx_ends = (wEnds / 2) * cos45;
-        const dx_perp = (L_bowtie / 2) * cos45;
-        const c3_x = C_u - dx_perp + dx_ends;
-        splitsList.push({
-          uAtY: (y) => c3_x - (y - c3_y) * miterFactor,
-          isBowtie: true
-        });
-      }
-    }
+    return generateBowtieSegment(params, W, u1, u2, startJoint === 'miter-bowtie', endJoint === 'miter-bowtie', segmentHangers);
   }
 
   const wD = Math.min(16, W - 2);
@@ -1678,7 +1621,7 @@ function generateSegmentMesh(
 
   // Helper to get offset U based on joint type
   const getOffsetU = (uVal: number, y: number, joint: string, isEnd: boolean, isTopHalf: boolean): number => {
-    if (joint === 'miter' || joint === 'miter-bowtie') {
+    if (joint === 'miter') {
       return isEnd ? (uVal - y * miterFactor) : (uVal + y * miterFactor);
     }
     if (joint === 'half-lap-female') {
@@ -1771,20 +1714,20 @@ function generateSegmentMesh(
     return [nx * scale, ny * scale, nz * scale];
   };
 
-  // Helper to build 2D profiles using 6 rows to allow sharp vertical step in half-lap and dBowtie T-junction prevention
+  // Duplicate the middle row to model the two sides of a half-lap step.
   const getProfilePoints = (uVal: number, joint: string, isEnd: boolean) => {
     const yArr = [0, tBorder, W];
-    const zArr = [0, dBowtie, profileMidHeight, profileMidHeight, hShelf, H];
+    const zArr = [0, profileMidHeight, profileMidHeight, hShelf, H];
     const pts: Array<Array<[number, number, number]>> = []; // [col][row]
     for (let c = 0; c < 3; c++) {
       pts[c] = [];
       const y = yArr[c];
-      for (let r = 0; r < 6; r++) {
+      for (let r = 0; r < 5; r++) {
         let z = zArr[r];
-        if (c === 0 && r === 4) z = Math.max(hShelf, profileMidHeight);
-        if (c === 2 && r === 5) z = hShelf; // clamp top row for inner hole to shelf height
-        // Row 0, 1, 2 are bottom half. Row 3, 4, 5 are top half.
-        const isTopHalf = r >= 3;
+        if (c === 0 && r === 3) z = Math.max(hShelf, profileMidHeight);
+        if (c === 2 && r === 4) z = hShelf; // clamp top row for inner hole to shelf height
+        // Rows 0 and 1 are below the step. Rows 2 to 4 are above it.
+        const isTopHalf = r >= 2;
         const u = getOffsetU(uVal, y, joint, isEnd, isTopHalf);
         pts[c][r] = [u, y, z];
       }
@@ -1801,7 +1744,7 @@ function generateSegmentMesh(
     const n = isEnd ? [1, 0, 0] as [number, number, number] : [-1, 0, 0] as [number, number, number];
 
     const addCapQ = (q: Array<[number, number, number]>) => {
-      const actNorm = (joint === 'miter' || joint === 'miter-bowtie' || joint.includes('dovetail'))
+      const actNorm = (joint === 'miter' || joint.includes('dovetail'))
         ? getNormalFromPoints(q[0], q[1], q[2], !flip)
         : n;
       if (flip) {
@@ -1811,122 +1754,11 @@ function generateSegmentMesh(
       }
     };
 
-    const addCapTri = (v0: [number, number, number], v1: [number, number, number], v2: [number, number, number]) => {
-      const actNorm = (joint === 'miter' || joint === 'miter-bowtie' || joint.includes('dovetail'))
-        ? getNormalFromPoints(v0, v1, v2, !flip)
-        : n;
-      if (flip) {
-        addTri(v0, v1, v2, actNorm);
-      } else {
-        addTri(v0, v2, v1, actNorm);
-      }
-    };
-
-    // Sub-quads of the cap (Row 3 to 4, Row 4 to 5)
-    const q2 = [pts[0][3], pts[1][3], pts[1][4], pts[0][4]] as Array<[number, number, number]>;
-    const q3 = [pts[0][4], pts[1][4], pts[1][5], pts[0][5]] as Array<[number, number, number]>;
-    const q5 = [pts[1][3], pts[2][3], pts[2][4], pts[1][4]] as Array<[number, number, number]>;
-    addCapQ(q2);
-    addCapQ(q3);
-    addCapQ(q5);
-
-    if (joint === 'flat-bowtie' || joint === 'miter-bowtie') {
-      const A_mid = pts[0][2]; // outer bottom-half (z=H/2)
-      const B_mid = pts[2][2]; // inner bottom-half (z=H/2)
-      const Col1_mid = pts[1][2]; // Col 1, z=H/2
-
-      const uVal = isEnd ? u2 : u1;
-      const C_y = W / 2;
-      const cos45 = 1 / Math.sqrt(2);
-      const dy_neck = (wNeck / 2) * cos45;
-      const dy_ends = (wEnds / 2) * cos45;
-      const dy_perp = (L_bowtie / 2) * cos45;
-
-      const y1_pocket = C_y - dy_perp - dy_ends;
-      const y4_pocket = W - y1_pocket;
-
-      const y_transition_left = (joint === 'flat-bowtie') ? (W / 2 - wNeck / 2) : (C_y - dy_neck);
-      const y_transition_right = (joint === 'flat-bowtie') ? tBorder : y4_pocket;
-
-      const getPtAtZ = (yVal: number, zVal: number): [number, number, number] => {
-        const u = getOffsetU(uVal, yVal, joint, isEnd, false);
-        return [u, yVal, zVal];
-      };
-
-      // 1. Cap face below z = dBowtie (level-by-level)
-      for (let i = 0; i < Y_splits.length - 1; i++) {
-        const y_low = Y_splits[i];
-        const y_high = Y_splits[i+1];
-        const y_mid = (y_low + y_high) / 2;
-
-        let isOpening = false;
-        if (joint === 'flat-bowtie') {
-          const y2 = W / 2 - wNeck / 2;
-          const y3 = W / 2 + wNeck / 2;
-          if (y_mid >= y2 && y_mid <= y3) isOpening = true;
-        } else {
-          const y_c0 = C_y - dy_neck;
-          const y_c1 = C_y + dy_neck;
-          if (y_mid >= y_c0 && y_mid <= y_c1) isOpening = true;
-        }
-
-        if (!isOpening) {
-          const p00 = getPtAtZ(y_low, 0);
-          const p10 = getPtAtZ(y_high, 0);
-          const p11 = getPtAtZ(y_high, dBowtie);
-          const p01 = getPtAtZ(y_low, dBowtie);
-          addCapQ([p00, p10, p11, p01]);
-        }
-      }
-
-      // 2. Cap face from z = dBowtie to z = H/2 (level-by-level)
-      // Left half: y in [0, tBorder]
-      for (let i = 0; i < Y_splits.length - 1; i++) {
-        const y_low = Y_splits[i];
-        const y_high = Y_splits[i+1];
-        if (y_high > tBorder) break;
-
-        const y_low_t = getPtAtZ(y_low, dBowtie);
-        const y_high_t = getPtAtZ(y_high, dBowtie);
-
-        if (y_high <= y_transition_left + 1e-6) {
-          addCapTri(A_mid, y_low_t, y_high_t);
-        } else if (y_low >= y_transition_left - 1e-6) {
-          addCapTri(Col1_mid, y_low_t, y_high_t);
-        }
-      }
-      // Add left transition triangle
-      const y_trans_left_t = getPtAtZ(y_transition_left, dBowtie);
-      addCapTri(A_mid, y_trans_left_t, Col1_mid);
-
-      // Right half: y in [tBorder, W]
-      for (let i = 0; i < Y_splits.length - 1; i++) {
-        const y_low = Y_splits[i];
-        const y_high = Y_splits[i+1];
-        if (y_low < tBorder) continue;
-
-        const y_low_t = getPtAtZ(y_low, dBowtie);
-        const y_high_t = getPtAtZ(y_high, dBowtie);
-
-        if (y_high <= y_transition_right + 1e-6) {
-          addCapTri(Col1_mid, y_low_t, y_high_t);
-        } else if (y_low >= y_transition_right - 1e-6) {
-          addCapTri(B_mid, y_low_t, y_high_t);
-        }
-      }
-      // Add right transition triangle
-      const y_trans_right_t = getPtAtZ(y_transition_right, dBowtie);
-      addCapTri(Col1_mid, y_trans_right_t, B_mid);
-    } else {
-      const qBottom_left_1 = [pts[0][0], pts[1][0], pts[1][1], pts[0][1]] as Array<[number, number, number]>;
-      const qBottom_left_2 = [pts[0][1], pts[1][1], pts[1][2], pts[0][2]] as Array<[number, number, number]>;
-      const qBottom_right_1 = [pts[1][0], pts[2][0], pts[2][1], pts[1][1]] as Array<[number, number, number]>;
-      const qBottom_right_2 = [pts[1][1], pts[2][1], pts[2][2], pts[1][2]] as Array<[number, number, number]>;
-      addCapQ(qBottom_left_1);
-      addCapQ(qBottom_left_2);
-      addCapQ(qBottom_right_1);
-      addCapQ(qBottom_right_2);
-    }
+    addCapQ([pts[0][0], pts[1][0], pts[1][1], pts[0][1]]);
+    addCapQ([pts[1][0], pts[2][0], pts[2][1], pts[1][1]]);
+    addCapQ([pts[0][2], pts[1][2], pts[1][3], pts[0][3]]);
+    addCapQ([pts[0][3], pts[1][3], pts[1][4], pts[0][4]]);
+    addCapQ([pts[1][2], pts[2][2], pts[2][3], pts[1][3]]);
   };
 
   addSegmentCap(startPts, false, startJoint);
@@ -1944,9 +1776,9 @@ function generateSegmentMesh(
     const uStart = pStart1[0];
     const uEnd = pEnd1[0];
 
-    const splits: SlantedSplit[] = [];
-    const isBottomHalf = r1 < 3 && r2 < 3;
-    const isTopHalf = r1 >= 3 && r2 >= 3;
+    const splits: Array<{ uAtY: (y: number) => number }> = [];
+    const isBottomHalf = r1 < 2 && r2 < 2;
+    const isTopHalf = r1 >= 2 && r2 >= 2;
 
     if (startJoint.startsWith('half-lap-') && isBottomHalf) {
       const uSplit = u1 + L_lap / 2;
@@ -1963,31 +1795,6 @@ function generateSegmentMesh(
         splits.push({ uAtY: () => uSplit });
       } else if (uStart > uEnd && uSplit < uStart && uSplit > uEnd) {
         splits.push({ uAtY: () => uSplit });
-      }
-    }
-
-    const touchesBowtiePocket = Math.min(pStart1[2], pStart2[2], pEnd1[2], pEnd2[2]) <= dBowtie + 1e-6;
-    if (params.jointType === 'bowtie' && touchesBowtiePocket) {
-      const y1 = pStart1[1];
-      const y2 = pStart2[1];
-
-      for (const split of splitsList) {
-        if (split.isBowtie) {
-          const uSplit1_slanted = split.uAtY(y1);
-          const uSplit2_slanted = split.uAtY(y2);
-
-          const min1 = Math.min(pStart1[0], pEnd1[0]);
-          const max1 = Math.max(pStart1[0], pEnd1[0]);
-          const min2 = Math.min(pStart2[0], pEnd2[0]);
-          const max2 = Math.max(pStart2[0], pEnd2[0]);
-
-          const in1 = uSplit1_slanted > min1 + 1e-5 && uSplit1_slanted < max1 - 1e-5;
-          const in2 = uSplit2_slanted > min2 + 1e-5 && uSplit2_slanted < max2 - 1e-5;
-
-          if (in1 || in2) {
-            splits.push(split);
-          }
-        }
       }
     }
 
@@ -2043,439 +1850,28 @@ function generateSegmentMesh(
     }
   };
 
-  // Outer Wall: Col 0, Row 0 to 5 (wound outward-facing, split at dBowtie)
+  // Outer wall, top face, pocket wall, shelf lip and inner wall.
   addLongQ(0, 0, 0, 1, [0, -1, 0]);
-  addLongQ(0, 1, 0, 2, [0, -1, 0]);
+  addLongQ(0, 2, 0, 3, [0, -1, 0]);
   addLongQ(0, 3, 0, 4, [0, -1, 0]);
-  addLongQ(0, 4, 0, 5, [0, -1, 0]);
-
-  // Top Face: Col 1 to 0, Row 5 (wound outward-facing)
-  addLongQ(1, 5, 0, 5, [0, 0, 1]);
-
-  // Pocket Wall: Col 1, Row 4 to 5 (wound outward-facing)
-  addLongQ(1, 4, 1, 5, [0, 1, 0]);
-
-  // Shelf Lip: Col 2 to 1, Row 4 (wound outward-facing)
-  addLongQ(2, 4, 1, 4, [0, 0, 1]);
-
-  // Inner Wall: Col 2, Row 0 to 4 (wound outward-facing, split at dBowtie)
-  addLongQ(2, 3, 2, 4, [0, 1, 0]);
-  addLongQ(2, 1, 2, 2, [0, 1, 0]);
+  addLongQ(1, 4, 0, 4, [0, 0, 1]);
+  addLongQ(1, 3, 1, 4, [0, 1, 0]);
+  addLongQ(2, 3, 1, 3, [0, 0, 1]);
+  addLongQ(2, 2, 2, 3, [0, 1, 0]);
   addLongQ(2, 0, 2, 1, [0, 1, 0]);
 
-  // Bottom face: Col 0 to 2, Row 0 (we carve bowties here if needed!)
-  // bottom face tiling using pre-defined hasBowtieStart and hasBowtieEnd
-
-  // Bottom face: Col 0 to 2, Row 0 (we carve bowties here if needed!)
-  // bottom face tiling using pre-defined hasBowtieStart and hasBowtieEnd
-
-  const normalize3D = (v: [number, number, number]): [number, number, number] => {
-    const len = Math.sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
-    return len > 1e-6 ? [v[0]/len, v[1]/len, v[2]/len] : [0, 0, 0];
-  };
-
-  if (!hasBowtieStart && !hasBowtieEnd) {
-    const bottomContour: [number, number][] = [
-      [startPts[0][0][0], startPts[0][0][1]],
-      [endPts[0][0][0], endPts[0][0][1]],
-      [endPts[1][0][0], endPts[1][0][1]],
-      [endPts[2][0][0], endPts[2][0][1]],
-      [startPts[2][0][0], startPts[2][0][1]],
-      [startPts[1][0][0], startPts[1][0][1]]
-    ];
-    const hangerOpenings = segmentHangers.map(hanger => (
-      getCirclePolygon(hanger.u, hanger.v, hangerDiameter)
-    ));
-    addPolygonFaceWithHoles(positions, normals, bottomContour, hangerOpenings, 0, [0, 0, -1]);
-  } else {
-    const u_start = (y: number) => {
-      if (startJoint === 'miter' || startJoint === 'miter-bowtie') {
-        return u1 + y * miterFactor;
-      }
-      return u1;
-    };
-
-    const u_end = (y: number) => {
-      if (endJoint === 'miter' || endJoint === 'miter-bowtie') {
-        return u2 - y * miterFactor;
-      }
-      return u2;
-    };
-
-    const getPocketStartBounds = (y: number): { p_L: number; p_R: number; inPocket: boolean } => {
-      if (!hasBowtieStart) return { p_L: u_start(y), p_R: u_start(y), inPocket: false };
-
-      if (startJoint === 'flat-bowtie') {
-        const y1 = W / 2 - wEnds / 2;
-        const y2 = W / 2 - wNeck / 2;
-        const y3 = W / 2 + wNeck / 2;
-        const y4 = W / 2 + wEnds / 2;
-        const uMid = u1 + L_bowtie / 2;
-
-        if (y >= y1 && y <= y4) {
-          const p_L = y < y2
-            ? u1 + (y - y2) * (uMid - u1) / (y1 - y2)
-            : y > y3
-              ? u1 + (y - y3) * (uMid - u1) / (y4 - y3)
-              : u1;
-          const inPocket = y > y1 && y < y4;
-          return { p_L, p_R: uMid, inPocket };
-        }
-      } else if (startJoint === 'miter-bowtie') {
-        const C_u = u1 + W / 2;
-        const C_y = W / 2;
-        const cos45 = 1 / Math.sqrt(2);
-        const dx_neck = (wNeck / 2) * cos45;
-        const dy_neck = (wNeck / 2) * cos45;
-        const dx_ends = (wEnds / 2) * cos45;
-        const dy_ends = (wEnds / 2) * cos45;
-        const dx_perp = (L_bowtie / 2) * cos45;
-        const dy_perp = (L_bowtie / 2) * cos45;
-
-        const c0_y = C_y - dy_neck;
-        const c1_y = C_y + dy_neck;
-        const c3_y = C_y - dy_perp - dy_ends;
-        const c2_y = C_y - dy_perp + dy_ends;
-
-        const c0_x = C_u - dx_neck;
-        const c1_x = C_u + dx_neck;
-        const c3_x = C_u + dx_perp - dx_ends;
-        const c2_x = C_u + dx_perp + dx_ends;
-
-        if (y >= c3_y && y <= c1_y) {
-          const p_L = y < c0_y
-            ? c3_x + (y - c3_y) * (c0_x - c3_x) / (c0_y - c3_y)
-            : u_start(y);
-          const p_R = y < c2_y
-            ? c3_x + (y - c3_y) * (c2_x - c3_x) / (c2_y - c3_y)
-            : c2_x + (y - c2_y) * (c1_x - c2_x) / (c1_y - c2_y);
-          const inPocket = y > c3_y && y <= c1_y;
-          return { p_L, p_R, inPocket };
-        }
-      }
-      return { p_L: u_start(y), p_R: u_start(y), inPocket: false };
-    };
-
-    const getPocketEndBounds = (y: number): { p_L: number; p_R: number; inPocket: boolean } => {
-      if (!hasBowtieEnd) return { p_L: u_end(y), p_R: u_end(y), inPocket: false };
-
-      if (endJoint === 'flat-bowtie') {
-        const y1 = W / 2 - wEnds / 2;
-        const y2 = W / 2 - wNeck / 2;
-        const y3 = W / 2 + wNeck / 2;
-        const y4 = W / 2 + wEnds / 2;
-        const uMid = u2 - L_bowtie / 2;
-
-        if (y >= y1 && y <= y4) {
-          const p_R = y < y2
-            ? u2 + (y - y2) * (uMid - u2) / (y1 - y2)
-            : y > y3
-              ? u2 + (y - y3) * (uMid - u2) / (y4 - y3)
-              : u2;
-          const inPocket = y > y1 && y < y4;
-          return { p_L: uMid, p_R, inPocket };
-        }
-      } else if (endJoint === 'miter-bowtie') {
-        const C_u = u2 - W / 2;
-        const C_y = W / 2;
-        const cos45 = 1 / Math.sqrt(2);
-        const dx_neck = (wNeck / 2) * cos45;
-        const dy_neck = (wNeck / 2) * cos45;
-        const dx_ends = (wEnds / 2) * cos45;
-        const dy_ends = (wEnds / 2) * cos45;
-        const dx_perp = (L_bowtie / 2) * cos45;
-        const dy_perp = (L_bowtie / 2) * cos45;
-
-        const c0_y = C_y - dy_neck;
-        const c1_y = C_y + dy_neck;
-        const c3_y = C_y - dy_perp - dy_ends;
-        const c2_y = C_y - dy_perp + dy_ends;
-
-        const c0_x = C_u + dx_neck;
-        const c1_x = C_u - dx_neck;
-        const c3_x = C_u - dx_perp + dx_ends;
-        const c2_x = C_u - dx_perp - dx_ends;
-
-        if (y >= c3_y && y <= c1_y) {
-          const p_L = y < c2_y
-            ? c3_x + (y - c3_y) * (c2_x - c3_x) / (c2_y - c3_y)
-            : c2_x + (y - c2_y) * (c1_x - c2_x) / (c1_y - c2_y);
-          const p_R = y < c0_y
-            ? c3_x + (y - c3_y) * (c0_x - c3_x) / (c0_y - c3_y)
-            : u_end(y);
-          const inPocket = y > c3_y && y <= c1_y;
-          return { p_L, p_R, inPocket };
-        }
-      }
-      return { p_L: u_end(y), p_R: u_end(y), inPocket: false };
-    };
-
-    const addSolidQuadRaw = (
-      uL_low: number, uR_low: number, y_low: number,
-      uL_high: number, uR_high: number, y_high: number
-    ) => {
-      const p00 = [uL_low, y_low, 0] as [number, number, number];
-      const p10 = [uR_low, y_low, 0] as [number, number, number];
-      const p11 = [uR_high, y_high, 0] as [number, number, number];
-      const p01 = [uL_high, y_high, 0] as [number, number, number];
-
-      const lowCollapsed = Math.abs(uL_low - uR_low) < 1e-5;
-      const highCollapsed = Math.abs(uL_high - uR_high) < 1e-5;
-
-      if (lowCollapsed && highCollapsed) return;
-
-      if (lowCollapsed) {
-        addTri(p00, p11, p01, [0, 0, -1]);
-      } else if (highCollapsed) {
-        addTri(p00, p10, p01, [0, 0, -1]);
-      } else {
-        addQ(p00, p10, p11, p01, [0, 0, -1]);
-      }
-    };
-
-    const addSolidQuad = (
-      uL_low: number, uR_low: number, y_low: number,
-      uL_high: number, uR_high: number, y_high: number
-    ) => {
-      if (y_low < tBorder && y_high > tBorder) {
-        const t = (tBorder - y_low) / (y_high - y_low);
-        const uL_mid = uL_low + t * (uL_high - uL_low);
-        const uR_mid = uR_low + t * (uR_high - uR_low);
-        addSolidQuad(uL_low, uR_low, y_low, uL_mid, uR_mid, tBorder);
-        addSolidQuad(uL_mid, uR_mid, tBorder, uL_high, uR_high, y_high);
-        return;
-      }
-
-      // Split in U direction at any slanted splits to avoid T-junctions
-      for (const split of splitsList) {
-        const uSplit_low = split.uAtY(y_low);
-        const uSplit_high = split.uAtY(y_high);
-
-        const inLow = uSplit_low > uL_low + 1e-5 && uSplit_low < uR_low - 1e-5;
-        const inHigh = uSplit_high > uL_high + 1e-5 && uSplit_high < uR_high - 1e-5;
-
-        if (inLow || inHigh) {
-          const splitLow = Math.max(uL_low, Math.min(uR_low, uSplit_low));
-          const splitHigh = Math.max(uL_high, Math.min(uR_high, uSplit_high));
-          addSolidQuad(uL_low, splitLow, y_low, uL_high, splitHigh, y_high);
-          addSolidQuad(splitLow, uR_low, y_low, splitHigh, uR_high, y_high);
-          return;
-        }
-      }
-
-      if (segmentHangers.length === 0) {
-        addSolidQuadRaw(uL_low, uR_low, y_low, uL_high, uR_high, y_high);
-        return;
-      }
-
-      const y_mid = (y_low + y_high) / 2;
-      const holeSlices = [] as Array<{
-        center: number;
-        leftLow: number;
-        leftHigh: number;
-        rightLow: number;
-        rightHigh: number;
-      }>;
-      for (const hanger of segmentHangers) {
-        const polygon = getCirclePolygon(hanger.u, hanger.v, hangerDiameter);
-        const minY = Math.min(...polygon.map(point => point[1]));
-        const maxY = Math.max(...polygon.map(point => point[1]));
-        if (y_mid <= minY || y_mid >= maxY) continue;
-
-        const intersections = [] as Array<{ xMid: number; xLow: number; xHigh: number }>;
-        for (let pointIndex = 0; pointIndex < polygon.length; pointIndex++) {
-          const p1 = polygon[pointIndex];
-          const p2 = polygon[(pointIndex + 1) % polygon.length];
-          if (y_mid <= Math.min(p1[1], p2[1]) || y_mid >= Math.max(p1[1], p2[1])) continue;
-          const xAt = (y: number) => p1[0] + ((y - p1[1]) * (p2[0] - p1[0])) / (p2[1] - p1[1]);
-          intersections.push({ xMid: xAt(y_mid), xLow: xAt(y_low), xHigh: xAt(y_high) });
-        }
-        intersections.sort((a, b) => a.xMid - b.xMid);
-        if (intersections.length !== 2) continue;
-
-        const [left, right] = intersections;
-        const tMid = (y_mid - y_low) / (y_high - y_low);
-        const regionLeftMid = uL_low + tMid * (uL_high - uL_low);
-        const regionRightMid = uR_low + tMid * (uR_high - uR_low);
-        const fullyInside = left.xMid >= regionLeftMid - 1e-5
-          && right.xMid <= regionRightMid + 1e-5
-          && left.xLow >= uL_low - 1e-5
-          && right.xLow <= uR_low + 1e-5
-          && left.xHigh >= uL_high - 1e-5
-          && right.xHigh <= uR_high + 1e-5;
-        if (fullyInside) {
-          holeSlices.push({
-            center: (left.xMid + right.xMid) / 2,
-            leftLow: left.xLow,
-            leftHigh: left.xHigh,
-            rightLow: right.xLow,
-            rightHigh: right.xHigh
-          });
-        }
-      }
-
-      if (holeSlices.length === 0) {
-        addSolidQuadRaw(uL_low, uR_low, y_low, uL_high, uR_high, y_high);
-        return;
-      }
-
-      holeSlices.sort((a, b) => a.center - b.center);
-      let leftLow = uL_low;
-      let leftHigh = uL_high;
-      for (const hole of holeSlices) {
-        addSolidQuadRaw(leftLow, hole.leftLow, y_low, leftHigh, hole.leftHigh, y_high);
-        leftLow = hole.rightLow;
-        leftHigh = hole.rightHigh;
-      }
-      addSolidQuadRaw(leftLow, uR_low, y_low, leftHigh, uR_high, y_high);
-    };
-
-    const addPocketCeilingQuad = (uL_low: number, uR_low: number, y_low: number, uL_high: number, uR_high: number, y_high: number) => {
-      const p00 = [uL_low, y_low, dBowtie] as [number, number, number];
-      const p10 = [uR_low, y_low, dBowtie] as [number, number, number];
-      const p11 = [uR_high, y_high, dBowtie] as [number, number, number];
-      const p01 = [uL_high, y_high, dBowtie] as [number, number, number];
-
-      const lowCollapsed = Math.abs(uL_low - uR_low) < 1e-5;
-      const highCollapsed = Math.abs(uL_high - uR_high) < 1e-5;
-
-      if (lowCollapsed && highCollapsed) return;
-
-      if (lowCollapsed) {
-        addTri(p00, p11, p01, [0, 0, -1]);
-      } else if (highCollapsed) {
-        addTri(p00, p10, p01, [0, 0, -1]);
-      } else {
-        addQ(p00, p10, p11, p01, [0, 0, -1]);
-      }
-    };
-
-    const addVerticalWall = (u_low: number, y_low: number, u_high: number, y_high: number, norm: [number, number, number]) => {
-      const p00 = [u_low, y_low, 0] as [number, number, number];
-      const p10 = [u_high, y_high, 0] as [number, number, number];
-      const p11 = [u_high, y_high, dBowtie] as [number, number, number];
-      const p01 = [u_low, y_low, dBowtie] as [number, number, number];
-
-      const collapsed = Math.abs(u_low - u_high) < 1e-5 && Math.abs(y_low - y_high) < 1e-5;
-      if (collapsed) return;
-
-      addQ(p00, p10, p11, p01, norm);
-    };
-
-    for (let i = 0; i < Y_splits.length - 1; i++) {
-      const y_low = Y_splits[i];
-      const y_high = Y_splits[i+1];
-      const y_mid = (y_low + y_high) / 2;
-
-      const u_L_low = u_start(y_low);
-      const u_L_high = u_start(y_high);
-      const u_R_low = u_end(y_low);
-      const u_R_high = u_end(y_high);
-
-      const pStart_low = getPocketStartBounds(y_low);
-      const pStart_mid = getPocketStartBounds(y_mid);
-      const pStart_high = getPocketStartBounds(y_high);
-
-      const pEnd_low = getPocketEndBounds(y_low);
-      const pEnd_mid = getPocketEndBounds(y_mid);
-      const pEnd_high = getPocketEndBounds(y_high);
-
-      // 1. Wing 1 (left of start pocket)
-      const hasWing1 = pStart_mid.inPocket && (pStart_mid.p_L > u_start(y_mid) + 1e-6);
-      if (hasWing1) {
-        addSolidQuad(
-          u_L_low, pStart_low.p_L, y_low,
-          u_L_high, pStart_high.p_L, y_high
-        );
-      }
-
-      // 2. Middle Region (between start pocket and end pocket)
-      const u_mid_low_start = pStart_mid.inPocket ? pStart_low.p_R : u_start(y_low);
-      const u_mid_low_end = pEnd_mid.inPocket ? pEnd_low.p_L : u_end(y_low);
-
-      const u_mid_mid_start = pStart_mid.inPocket ? pStart_mid.p_R : u_start(y_mid);
-      const u_mid_mid_end = pEnd_mid.inPocket ? pEnd_mid.p_L : u_end(y_mid);
-
-      const u_mid_high_start = pStart_mid.inPocket ? pStart_high.p_R : u_start(y_high);
-      const u_mid_high_end = pEnd_mid.inPocket ? pEnd_high.p_L : u_end(y_high);
-
-      const hasMain = u_mid_mid_start < u_mid_mid_end - 1e-6;
-      if (hasMain) {
-        addSolidQuad(
-          u_mid_low_start, u_mid_low_end, y_low,
-          u_mid_high_start, u_mid_high_end, y_high
-        );
-      }
-
-      // 3. Wing 2 (right of end pocket)
-      const hasWing2 = pEnd_mid.inPocket && (pEnd_mid.p_R < u_end(y_mid) - 1e-6);
-      if (hasWing2) {
-        addSolidQuad(
-          pEnd_low.p_R, u_R_low, y_low,
-          pEnd_high.p_R, u_R_high, y_high
-        );
-      }
-
-      // 4. Start pocket hollow & walls
-      if (hasBowtieStart && pStart_mid.inPocket) {
-        // Ceiling
-        addPocketCeilingQuad(
-          pStart_low.p_L, pStart_low.p_R, y_low,
-          pStart_high.p_L, pStart_high.p_R, y_high
-        );
-        // Left wall
-        if (pStart_mid.p_L > u_start(y_mid) + 1e-6) {
-          const dx = pStart_high.p_L - pStart_low.p_L;
-          const dy = y_high - y_low;
-          const norm = normalize3D([dy, -dx, 0]);
-          addVerticalWall(pStart_low.p_L, y_low, pStart_high.p_L, y_high, norm);
-        }
-        // Right wall
-        const dx = pStart_high.p_R - pStart_low.p_R;
-        const dy = y_high - y_low;
-        const norm = normalize3D([-dy, dx, 0]);
-        addVerticalWall(pStart_low.p_R, y_low, pStart_high.p_R, y_high, norm);
-      }
-
-      // 5. End pocket hollow & walls
-      if (hasBowtieEnd && pEnd_mid.inPocket) {
-        // Ceiling
-        addPocketCeilingQuad(
-          pEnd_low.p_L, pEnd_low.p_R, y_low,
-          pEnd_high.p_L, pEnd_high.p_R, y_high
-        );
-        // Left wall
-        const dx = pEnd_high.p_L - pEnd_low.p_L;
-        const dy = y_high - y_low;
-        const norm = normalize3D([dy, -dx, 0]);
-        addVerticalWall(pEnd_low.p_L, y_low, pEnd_high.p_L, y_high, norm);
-        // Right wall
-        if (pEnd_mid.p_R < u_end(y_mid) - 1e-6) {
-          const dx = pEnd_high.p_R - pEnd_low.p_R;
-          const dy = y_high - y_low;
-          const norm = normalize3D([-dy, dx, 0]);
-          addVerticalWall(pEnd_low.p_R, y_low, pEnd_high.p_R, y_high, norm);
-        }
-      }
-    }
-
-    if (params.jointType === 'bowtie') {
-      const C_y = W / 2;
-      const cos45 = 1 / Math.sqrt(2);
-      const dy_ends = (wEnds / 2) * cos45;
-      const dy_perp = (L_bowtie / 2) * cos45;
-      const y1_pocket = C_y - dy_perp - dy_ends;
-
-      if (hasBowtieStart && startJoint === 'miter-bowtie') {
-        const pStart_low = getPocketStartBounds(y1_pocket);
-        addVerticalWall(pStart_low.p_L, y1_pocket, pStart_low.p_R, y1_pocket, [0, 1, 0]);
-      }
-      if (hasBowtieEnd && endJoint === 'miter-bowtie') {
-        const pEnd_low = getPocketEndBounds(y1_pocket);
-        addVerticalWall(pEnd_low.p_L, y1_pocket, pEnd_low.p_R, y1_pocket, [0, 1, 0]);
-      }
-    }
-  }
+  const bottomContour: [number, number][] = [
+    [startPts[0][0][0], startPts[0][0][1]],
+    [endPts[0][0][0], endPts[0][0][1]],
+    [endPts[1][0][0], endPts[1][0][1]],
+    [endPts[2][0][0], endPts[2][0][1]],
+    [startPts[2][0][0], startPts[2][0][1]],
+    [startPts[1][0][0], startPts[1][0][1]]
+  ];
+  const hangerOpenings = segmentHangers.map(hanger => (
+    getCirclePolygon(hanger.u, hanger.v, hangerDiameter)
+  ));
+  addPolygonFaceWithHoles(positions, normals, bottomContour, hangerOpenings, 0, [0, 0, -1]);
 
   // 3. Exposed step faces for half-lap joint
   const addStepFace = (uStartStep: number, uEndStep: number, up: boolean) => {
