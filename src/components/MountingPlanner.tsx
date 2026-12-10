@@ -1,6 +1,6 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { FrameParams } from '../utils/geometry';
-import { getFramePlanDimensions, isStripValid, MAX_STRIPS, STRIP_LIMITS } from '../utils/mounting';
+import { createStripValidator, getFramePlanDimensions, MAX_STRIPS, STRIP_LIMITS } from '../utils/mounting';
 import type { StripPlacement } from '../utils/mounting';
 import { TRANSLATIONS } from '../utils/translations';
 import type { Lang } from '../utils/translations';
@@ -69,6 +69,7 @@ export const MountingPlanner: React.FC<MountingPlannerProps> = ({
   }, []);
 
   const frame = getFramePlanDimensions(params);
+  const isStripValid = useMemo(() => createStripValidator(params), [params]);
   const clampX = (value: number) => {
     const limit = Math.min(STRIP_LIMITS.x.max, frame.outerBoundsWidth / 2);
     return Math.max(-limit, Math.min(limit, value));
@@ -206,12 +207,11 @@ export const MountingPlanner: React.FC<MountingPlannerProps> = ({
     const interaction = interactionRef.current;
     if (!interaction || interaction.pointerId !== event.pointerId) return;
     if (interaction.kind === 'pan') {
-      setPanOffset((current) => ({
-        x: current.x + event.clientX - interaction.lastX,
-        y: current.y + event.clientY - interaction.lastY
-      }));
+      const dx = event.clientX - interaction.lastX;
+      const dy = event.clientY - interaction.lastY;
       interaction.lastX = event.clientX;
       interaction.lastY = event.clientY;
+      setPanOffset((current) => ({ x: current.x + dx, y: current.y + dy }));
       return;
     }
 
@@ -345,7 +345,7 @@ export const MountingPlanner: React.FC<MountingPlannerProps> = ({
             )}
 
             {strips.map((strip) => {
-              const valid = isStripValid(params, strip);
+              const valid = isStripValid(strip);
               const selected = activeStripId === strip.id;
               const status = valid
                 ? (lang === 'pl' ? 'położenie poprawne' : 'valid placement')
@@ -376,7 +376,6 @@ export const MountingPlanner: React.FC<MountingPlannerProps> = ({
                     fill={valid ? 'rgba(0,168,255,.7)' : 'rgba(255,81,0,.65)'}
                     stroke={selected ? '#fff' : (valid ? '#00c8ff' : '#ff5100')}
                     strokeWidth={(selected ? 2 : 1) / zoom}
-                    pointerEvents="none"
                   />
                   <text x={0} y={3} fill="#fff" fontSize={Math.max(7, 7 * baseScale)} fontFamily="sans-serif" fontWeight="bold" textAnchor="middle" pointerEvents="none" transform="scale(1,-1)">
                     {strip.size === 'custom' ? 'C' : strip.size}

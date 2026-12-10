@@ -1,4 +1,4 @@
-import { getHangerHoles } from './geometry.ts';
+import { getBowtieMortiseFootprints, getHangerHoles } from './geometry.ts';
 import type { FrameParams } from './geometry.ts';
 import { getEffectiveFrameDimensions } from './params.ts';
 
@@ -160,24 +160,19 @@ function stripPolygon(strip: StripPlacement): Point[] {
   }));
 }
 
-/** True only when the entire tape rectangle lies on frame material on the back face. */
-export function isStripValid(params: FrameParams, strip: StripPlacement): boolean {
+/** Prepare the contact surface once for all the strips on this frame. */
+export function createStripValidator(params: FrameParams): (strip: StripPlacement) => boolean {
   if (
-    ![strip.x, strip.y, strip.w, strip.l, strip.angle].every(Number.isFinite) ||
-    strip.x < STRIP_LIMITS.x.min || strip.x > STRIP_LIMITS.x.max ||
-    strip.y < STRIP_LIMITS.y.min || strip.y > STRIP_LIMITS.y.max ||
-    strip.w < STRIP_LIMITS.w.min || strip.w > STRIP_LIMITS.w.max ||
-    strip.l < STRIP_LIMITS.l.min || strip.l > STRIP_LIMITS.l.max ||
-    strip.angle < STRIP_LIMITS.angle.min || strip.angle > STRIP_LIMITS.angle.max ||
     ![params.wPic, params.clearance, params.tBorder, params.sShelf, params.cornerRadius].every(Number.isFinite) ||
     (params.shape !== 'rect' && params.shape !== 'hex') ||
     params.wPic <= 0 || params.clearance < 0 || params.tBorder <= 0 || params.sShelf < 0 || params.cornerRadius < 0 ||
     (params.shape === 'rect' && (!Number.isFinite(params.lPic) || params.lPic <= 0)) ||
     (params.hangerEnabled && (!Number.isFinite(params.height) || !Number.isFinite(params.hangerDiameter) || params.hangerDiameter <= 0))
-  ) return false;
+  ) return () => false;
 
   const dimensions = getFramePlanDimensions(params);
-  if (dimensions.wHole <= 0 || dimensions.lHole <= 0) return false;
+  const mortises = getBowtieMortiseFootprints(params);
+  if (dimensions.wHole <= 0 || dimensions.lHole <= 0 || !mortises) return () => false;
   const outer = params.shape === 'hex'
     ? hexagon(dimensions.wOut)
     : roundedRectangle(dimensions.wOut, dimensions.lOut, params.cornerRadius);
@@ -189,16 +184,7 @@ export function isStripValid(params: FrameParams, strip: StripPlacement): boolea
         { x: dimensions.wHole / 2, y: dimensions.lHole / 2 },
         { x: -dimensions.wHole / 2, y: dimensions.lHole / 2 }
       ];
-  const tape = stripPolygon(strip);
-
-  // The outer outline and inner opening are convex. Every tape vertex must fit
-  // inside the outer outline; then intersection testing catches a hole crossing
-  // even when none of the tape's four corners lands inside the opening.
-  if (!tape.every((point) => pointInConvexPolygon(point, outer))) return false;
-  if (polygonsIntersect(tape, hole)) return false;
-
-  // The rectangular frame generator leaves a square-to-dodecagon transition
-  // at each hanger opening. Only the dodecagonal opening lacks material.
+  const openings = [hole, ...mortises.map((contour) => contour.map(([x, y]) => ({ x, y })))];
   if (params.shape === 'rect' && params.hangerEnabled && params.tBorder > 4 && params.height > 4) {
     const centers = getHangerHoles(
       params,
@@ -209,16 +195,30 @@ export function isStripValid(params: FrameParams, strip: StripPlacement): boolea
     );
     const cutoutDiameter = Math.min(params.hangerDiameter, params.tBorder - 2);
     for (const center of centers) {
-      const cutout = Array.from({ length: 12 }, (_, index) => {
+      openings.push(Array.from({ length: 12 }, (_, index) => {
         const angle = (index * 2 * Math.PI) / 12;
         return {
           x: center.cx + (cutoutDiameter / 2) * Math.cos(angle),
           y: center.cy + (cutoutDiameter / 2) * Math.sin(angle)
         };
-      });
-      if (polygonsIntersect(tape, cutout)) return false;
+      }));
     }
   }
 
-  return true;
+  return (strip) => {
+    if (!Object.entries(STRIP_LIMITS).every(([key, { min, max }]) => {
+      const value = strip[key as keyof StripPlacement];
+      return Number.isFinite(value) && value >= min && value <= max;
+    })) return false;
+
+    const tape = stripPolygon(strip);
+    // Checking for intersections also catches strips that bridge an opening.
+    return tape.every((point) => pointInConvexPolygon(point, outer))
+      && openings.every((opening) => !polygonsIntersect(tape, opening));
+  };
+}
+
+/** True only when the entire tape rectangle lies on frame material on the back face. */
+export function isStripValid(params: FrameParams, strip: StripPlacement): boolean {
+  return createStripValidator(params)(strip);
 }

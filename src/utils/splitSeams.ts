@@ -1,23 +1,33 @@
-/**
- * Enumerate safe split boundaries for a straight frame rail.
- *
- * Kept free of geometry imports so parameter validation and mesh generation can
- * share the same seam policy without a runtime import cycle.
- */
-export interface SplitSeamPlanInput {
-  length: number;
-  maxPartLength: number;
-  maxNominalSpan: number;
-  keepouts: number[];
-  seamClearance: number;
-  cornerClearance: number;
-  minimumJointSpan?: number;
+import type { FrameParams } from './geometry.ts';
+
+type RailParams = Pick<FrameParams, 'shape' | 'jointType' | 'tBorder' | 'sShelf' | 'maxPartLength' | 'hangerDiameter'>;
+type Span = { min: number; max: number };
+
+export const HALF_LAP_PROJECTION = 7.5;
+const DOVETAIL_CLEARANCE = 0.15;
+const JOINT_MARGIN = 0.25;
+const EPSILON = 1e-8;
+
+export function getMiterFactor(shape: FrameParams['shape']): number {
+  return shape === 'hex' ? 1 / Math.sqrt(3) : 1;
 }
 
-export interface SplitSeamPlanResult {
-  boundaries: number[] | null;
-  /** Matches the geometry planner's targeted corner + hanger failure condition. */
-  hangerAndCornerBlocked: boolean;
+function dovetailDepth(borderWidth: number): number {
+  return Math.min(8, borderWidth);
+}
+
+/** An interlocking tongue or socket traced across the border, from the outside in. */
+export function getDovetailContour(borderWidth: number, seam: number, socket: boolean): [number, number][] {
+  const clearance = socket ? DOVETAIL_CLEARANCE : 0;
+  const base = seam + clearance;
+  const tip = base + dovetailDepth(borderWidth);
+  const center = borderWidth / 2;
+  const head = Math.min(8, center - 0.6) + clearance;
+  const neck = (head - clearance) / 2 + clearance;
+  return [
+    [base, 0], [base, center - neck], [tip, center - head],
+    [tip, center + head], [base, center + neck], [base, borderWidth]
+  ];
 }
 
 export function getBowtieJointLayout(railWidth: number) {
@@ -69,77 +79,93 @@ export function bowtieCornerIntersectsBore(railWidth: number, u: number, v: numb
   return centerInside;
 }
 
-export function planSafeSplitBoundaries(
-  input: SplitSeamPlanInput,
-  accepts: (boundaries: number[]) => boolean = () => true
-): SplitSeamPlanResult {
-  const { length, maxPartLength, maxNominalSpan, keepouts, seamClearance, cornerClearance } = input;
-  const minimumSegmentSpan = Math.max(input.minimumJointSpan ?? 0, Math.min(10, Math.max(2, maxNominalSpan / 4)));
-  let hangerAndCornerBlocked = false;
-
-  if (length <= maxPartLength + 1e-6 && accepts([0, length])) {
-    return { boundaries: [0, length], hangerAndCornerBlocked };
+/** Nominal spans between seams, accounting for the projection on each type of segment. */
+export function getSplitRailSpans(params: RailParams): { first: Span; middle: Span; last: Span; jointReach: number } {
+  const { jointType, maxPartLength, shape, tBorder, sShelf } = params;
+  const railWidth = tBorder + sShelf;
+  const miter = getMiterFactor(shape);
+  const miterReach = railWidth * miter;
+  if (jointType === 'half-lap') {
+    const projection = HALF_LAP_PROJECTION;
+    const corner = { min: miterReach + projection + JOINT_MARGIN, max: maxPartLength - projection };
+    return { first: corner, middle: { min: 2 * projection + JOINT_MARGIN, max: maxPartLength - 2 * projection }, last: corner, jointReach: projection };
   }
-
-  const firstCount = Math.max(2, Math.ceil(length / maxNominalSpan));
-  for (let count = firstCount; count <= Math.min(1000, Math.ceil(length / minimumSegmentSpan)); count++) {
-    let boundaries: number[] | null = [0];
-    const desiredSpan = length / count;
-
-    for (let index = 1; index < count; index++) {
-      const previous = boundaries[boundaries.length - 1];
-      const remaining = count - index;
-      const lower = Math.max(
-        previous + minimumSegmentSpan,
-        length - remaining * maxNominalSpan,
-        index === 1 ? cornerClearance : 0
-      );
-      const upper = Math.min(
-        length - remaining * minimumSegmentSpan,
-        previous + maxNominalSpan,
-        index === count - 1 ? length - cornerClearance : length
-      );
-      if (lower > upper + 1e-8) {
-        boundaries = null;
-        break;
-      }
-
-      const target = index * desiredSpan;
-      const closest = Math.max(lower, Math.min(upper, target));
-      const isSafe = (candidate: number) => candidate >= lower - 1e-8 && candidate <= upper + 1e-8
-        && keepouts.every(center => Math.abs(candidate - center) >= seamClearance - 1e-8);
-      if (isSafe(closest)) {
-        boundaries.push(closest);
-        continue;
-      }
-
-      const candidates = new Set<number>([lower, upper]);
-      for (const center of keepouts) {
-        candidates.add(center - seamClearance - 0.1);
-        candidates.add(center + seamClearance + 0.1);
-      }
-      for (let candidate = lower; candidate <= upper; candidate += 0.5) candidates.add(candidate);
-
-      const safeCandidates = [...candidates].filter(isSafe);
-      if (safeCandidates.length === 0) {
-        if (lower <= upper + 1e-8 && cornerClearance > 0 && keepouts.length > 0) {
-          hangerAndCornerBlocked = true;
-        }
-        boundaries = null;
-        break;
-      }
-      safeCandidates.sort((a, b) => Math.abs(a - target) - Math.abs(b - target));
-      boundaries.push(safeCandidates[0]);
-    }
-
-    if (boundaries) {
-      boundaries.push(length);
-      const fits = boundaries.slice(1).every((end, index) => (
-        end - boundaries![index] <= maxNominalSpan + 1e-6
-      ));
-      if (fits && accepts(boundaries)) return { boundaries, hangerAndCornerBlocked };
-    }
+  if (jointType === 'dovetail') {
+    const depth = dovetailDepth(tBorder);
+    const socketReach = Math.max(miterReach + DOVETAIL_CLEARANCE,
+      ...getDovetailContour(tBorder, 0, true).map(([u, v]) => u + v * miter));
+    return {
+      first: { min: miterReach + JOINT_MARGIN, max: maxPartLength - depth },
+      middle: { min: depth + DOVETAIL_CLEARANCE + JOINT_MARGIN, max: maxPartLength - depth + DOVETAIL_CLEARANCE },
+      last: { min: socketReach + JOINT_MARGIN, max: maxPartLength + DOVETAIL_CLEARANCE },
+      jointReach: depth + DOVETAIL_CLEARANCE
+    };
   }
+  const bowtie = getBowtieJointLayout(railWidth);
+  const corner = { min: bowtie.cornerClearance, max: maxPartLength };
+  return { first: corner, middle: { min: bowtie.minimumJointSpan, max: maxPartLength }, last: corner, jointReach: bowtie.length / 2 };
+}
 
-  return { boundaries: null, hangerAndCornerBlocked };
+function intersectSpans(first: Span, second: Span): Span[] {
+  const min = Math.max(first.min, second.min);
+  const max = Math.min(first.max, second.max);
+  return min <= max + EPSILON ? [{ min, max: Math.max(min, max) }] : [];
+}
+
+function closestInSpans(spans: Span[], limits: Span, target: number): number | undefined {
+  let closest: number | undefined;
+  for (const span of spans.flatMap((span) => intersectSpans(span, limits))) {
+    const candidate = Math.max(span.min, Math.min(span.max, target));
+    if (closest === undefined || Math.abs(candidate - target) < Math.abs(closest - target)) closest = candidate;
+  }
+  return closest;
+}
+
+/** Keep all reachable seam ranges until a complete layout fits, then prefer evenly sized parts. */
+export function planSafeSplitBoundaries(params: RailParams, length: number, keepouts: number[] = []): number[] | null {
+  if (length <= params.maxPartLength + EPSILON) return [0, length];
+  const { first, middle, last, jointReach } = getSplitRailSpans(params);
+  if (first.min > first.max || last.min > last.max) return null;
+
+  const lastSeam = length - last.min;
+  const maximumParts = 2 + Math.floor((lastSeam - first.min + EPSILON) / middle.min);
+  const boreRadius = Math.min(params.hangerDiameter, params.tBorder - 2) / 2;
+  const clearance = boreRadius + jointReach + 1;
+  const allowed: Span[] = [];
+  let min = first.min;
+  for (const center of keepouts.toSorted((a, b) => a - b)) {
+    const max = Math.min(lastSeam, center - clearance);
+    if (min <= max) allowed.push({ min, max });
+    min = Math.max(min, center + clearance);
+  }
+  if (min <= lastSeam) allowed.push({ min, max: lastSeam });
+
+  const reachable: Span[][] = [[{ min: 0, max: 0 }]];
+  for (let index = 1; index < maximumParts; index++) {
+    const span = index === 1 ? first : middle;
+    const next = reachable[index - 1].flatMap((previous) => {
+      const step = { min: previous.min + span.min, max: previous.max + span.max };
+      return allowed.flatMap((safe) => intersectSpans(step, safe));
+    }).sort((a, b) => a.min - b.min);
+    if (next.length === 0) return null;
+    const merged: Span[] = [];
+    for (const range of next) {
+      const previous = merged.at(-1);
+      if (previous && range.min <= previous.max + EPSILON) previous.max = Math.max(range.max, previous.max);
+      else merged.push(range);
+    }
+    reachable.push(merged);
+
+    const idealSpan = length / (index + 1);
+    const seam = closestInSpans(merged, { min: length - last.max, max: lastSeam }, index * idealSpan);
+    if (seam === undefined) continue;
+    const reversed = [length, seam];
+    for (let earlier = index - 1; earlier > 0; earlier--) {
+      const boundary = reversed[reversed.length - 1];
+      const limits = { min: boundary - middle.max, max: boundary - middle.min };
+      reversed.push(closestInSpans(reachable[earlier], limits, earlier * idealSpan)!);
+    }
+    return [0, ...reversed.reverse()];
+  }
+  return null;
 }

@@ -61,7 +61,7 @@ test('an editable project with a printability error survives autosave and JSON i
     getItem: (key) => data.get(key) ?? null,
     setItem: (key, value) => data.set(key, value)
   };
-  assert.equal(saveProjectToStorage(storage, draft), true);
+  assert.equal(saveProjectToStorage(storage, draft, null).kind, 'saved');
   const loaded = loadProjectFromStorageResult(storage, baseProject());
   assert.deepEqual(loaded.project, draft);
   assert.equal(loaded.recoveryEncountered, false);
@@ -89,7 +89,7 @@ test('local save and restore use the versioned key and ignore corrupt stored dat
     setItem: (key, value) => data.set(key, value)
   };
   const project = baseProject();
-  assert.equal(saveProjectToStorage(storage, project), true);
+  assert.equal(saveProjectToStorage(storage, project, null).kind, 'saved');
   assert.equal(data.has(PROJECT_STORAGE_KEY), true);
   assert.deepEqual(loadProjectFromStorage(storage, baseProject()), project);
 
@@ -118,5 +118,47 @@ test('unreadable local data remains untouched if a recovery copy cannot be writt
   const result = loadProjectFromStorageResult(storage, baseProject());
   assert.equal(result.recoveryEncountered, true);
   assert.equal(result.recoverySaved, false);
+  assert.equal(result.storedText, raw);
+  assert.deepEqual(saveProjectToStorage(storage, result.project, result.storedText, result.recoveryRaw), { kind: 'recovery-blocked' });
   assert.equal(storage.getItem(PROJECT_STORAGE_KEY), raw);
+});
+
+test('autosave preserves an externally updated project and returns the conflicting version', () => {
+  const original = JSON.stringify(baseProject());
+  const data = new Map([[PROJECT_STORAGE_KEY, original]]);
+  const storage = {
+    getItem: (key) => data.get(key) ?? null,
+    setItem: (key, value) => data.set(key, value)
+  };
+  const olderTab = loadProjectFromStorageResult(storage, baseProject());
+  const updated = baseProject();
+  updated.params.wPic = 350;
+  const newer = saveProjectToStorage(storage, updated, original);
+  assert.equal(newer.kind, 'saved');
+
+  const languageEdit = { ...olderTab.project, lang: 'en' };
+  assert.deepEqual(saveProjectToStorage(storage, languageEdit, olderTab.storedText), { kind: 'conflict', text: newer.text });
+  assert.deepEqual(loadProjectFromStorage(storage, baseProject()), updated);
+  assert.equal(saveProjectToStorage(storage, updated, olderTab.storedText).kind, 'saved');
+});
+
+test('autosave keeps both recovery versions until the current unreadable project can be backed up', () => {
+  const unreadable = '';
+  const olderBackup = '{older-backup}';
+  const data = new Map([[PROJECT_STORAGE_KEY, unreadable], [PROJECT_RECOVERY_KEY, olderBackup]]);
+  const storage = {
+    getItem: (key) => data.get(key) ?? null,
+    setItem: (key, value) => data.set(key, value)
+  };
+  const loaded = loadProjectFromStorageResult(storage, baseProject());
+  assert.equal(loaded.recoveryRaw, unreadable);
+  const save = () => saveProjectToStorage(storage, loaded.project, loaded.storedText, loaded.recoveryRaw);
+  assert.equal(save().kind, 'recovery-blocked');
+  assert.equal(data.get(PROJECT_STORAGE_KEY), unreadable);
+  assert.equal(data.get(PROJECT_RECOVERY_KEY), olderBackup);
+
+  data.delete(PROJECT_RECOVERY_KEY);
+  assert.equal(save().kind, 'saved');
+  assert.equal(data.get(PROJECT_RECOVERY_KEY), unreadable);
+  assert.deepEqual(parseProjectText(data.get(PROJECT_STORAGE_KEY)), loaded.project);
 });

@@ -1,8 +1,10 @@
 import type { FrameParams } from './geometry';
-import { bowtieCornerIntersectsBore, getBowtieJointLayout, planSafeSplitBoundaries } from './splitSeams.ts';
+import { bowtieCornerIntersectsBore, getSplitRailSpans, planSafeSplitBoundaries } from './splitSeams.ts';
 
 export const BOWTIE_BORE_COLLISION = 'A mounting recess intersects a bowtie corner pocket. Reduce the recess diameter or count, lengthen that side, or choose a different joint.';
 export const SPLIT_CORNER_TOO_LONG = 'The corners do not fit within the maximum part length. Increase that limit or reduce the border or support shelf width.';
+export const NO_SAFE_SPLIT = 'The rails cannot be split within the maximum part length. Increase that limit or reduce the border or support shelf width.';
+export const NO_SAFE_HANGER_SEAM = 'There is no split seam clear of the mounting recesses. Increase the maximum part length or change the mounting recess settings.';
 
 export const DEFAULT_PARAMS: FrameParams = {
   shape: 'rect',
@@ -248,39 +250,29 @@ export function validateFrameParams(params: unknown, { printable = true } = {}):
 
   if (!printable || errors.length > 0 || !paramsTyped.splitEnabled) return errors;
 
-  const width = paramsTyped.tBorder + paramsTyped.sShelf;
-  const bowtie = paramsTyped.jointType === 'bowtie' ? getBowtieJointLayout(width) : null;
-  const miterReach = shape === 'hex' ? width / Math.sqrt(3) : width;
-  const maxBowtieSpan = paramsTyped.maxPartLength - 0.25;
-  if (miterReach > paramsTyped.maxPartLength || (bowtie && bowtie.cornerClearance > maxBowtieSpan)) {
-    errors.push(SPLIT_CORNER_TOO_LONG);
-    return errors;
+  const { outerWidth, outerLength } = getEffectiveFrameDimensions(paramsTyped);
+  const railLengths = shape === 'hex' ? [outerWidth / Math.sqrt(3)] : [outerWidth, outerLength];
+  const { first, last } = getSplitRailSpans(paramsTyped);
+  if (railLengths.some(length => length > paramsTyped.maxPartLength) && (first.min > first.max || last.min > last.max)) {
+    return [SPLIT_CORNER_TOO_LONG];
   }
+  if (railLengths.some(length => !planSafeSplitBoundaries(paramsTyped, length))) return [NO_SAFE_SPLIT];
 
-  if (bowtie && paramsTyped.hangerEnabled) {
-    const dimensions = getEffectiveFrameDimensions(paramsTyped);
-    const railLength = paramsTyped.hangerSide === 'top' || paramsTyped.hangerSide === 'bottom'
-      ? dimensions.outerWidth
-      : dimensions.outerLength;
+  if (paramsTyped.hangerEnabled) {
+    const railLength = paramsTyped.hangerSide === 'top' || paramsTyped.hangerSide === 'bottom' ? outerWidth : outerLength;
     const hangerCenters = paramsTyped.hangerCount === 1
       ? [railLength / 2]
       : [railLength / 3, 2 * railLength / 3];
-    const hangerRadius = Math.min(paramsTyped.hangerDiameter, paramsTyped.tBorder - 2) / 2;
-    if (bowtieCornerIntersectsBore(width, hangerCenters[0], paramsTyped.tBorder / 2, hangerRadius)) {
-      errors.push(BOWTIE_BORE_COLLISION);
-      return errors;
+    if (paramsTyped.jointType === 'bowtie') {
+      const hangerRadius = Math.min(paramsTyped.hangerDiameter, paramsTyped.tBorder - 2) / 2;
+      if (bowtieCornerIntersectsBore(paramsTyped.tBorder + paramsTyped.sShelf, hangerCenters[0], paramsTyped.tBorder / 2, hangerRadius)) {
+        return [BOWTIE_BORE_COLLISION];
+      }
     }
-    const seamPlan = planSafeSplitBoundaries({
-      length: railLength,
-      maxPartLength: paramsTyped.maxPartLength,
-      maxNominalSpan: maxBowtieSpan,
-      keepouts: hangerCenters,
-      seamClearance: hangerRadius + bowtie.length / 2 + 1,
-      cornerClearance: bowtie.cornerClearance,
-      minimumJointSpan: bowtie.minimumJointSpan
-    });
-    if (seamPlan.hangerAndCornerBlocked && !seamPlan.boundaries) {
-      errors.push('The selected hanger side has no safe split seam between the bowtie corner joints. Increase that frame dimension, reduce hanger diameter or count, or choose a different joint.');
+    if (!planSafeSplitBoundaries(paramsTyped, railLength, hangerCenters)) {
+      return [paramsTyped.jointType === 'bowtie'
+        ? 'The selected hanger side has no safe split seam between the bowtie corner joints. Increase that frame dimension, reduce hanger diameter or count, or choose a different joint.'
+        : NO_SAFE_HANGER_SEAM];
     }
   }
   return errors;

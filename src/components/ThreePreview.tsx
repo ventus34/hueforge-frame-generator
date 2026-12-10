@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { isStripValid } from '../utils/mounting';
+import { createStripValidator } from '../utils/mounting';
 import type { FrameParams, SplitPart } from '../utils/geometry';
 import type { Lang } from '../utils/translations';
 import type { Strip } from './MountingPlanner';
@@ -523,10 +523,11 @@ export const ThreePreview: React.FC<ThreePreviewProps> = ({
     });
     tapeMeshesRef.current = [];
 
-    if (visualizeTape) {
+    if (visualizeTape && strips.length > 0) {
       const backY = -0.3;
+      const isStripValid = createStripValidator(params);
       strips.forEach((strip) => {
-        const valid = isStripValid(params, strip);
+        const valid = isStripValid(strip);
         const tapeGeometry = new THREE.BoxGeometry(strip.w, 0.6, strip.l);
         const tapeMaterial = new THREE.MeshStandardMaterial({
           color: valid ? 0x00c8ff : 0xff5100,

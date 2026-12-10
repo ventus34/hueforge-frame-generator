@@ -75,6 +75,17 @@ test('excludes the actual dodecagonal hanger opening from the back-face support 
   assert.equal(isStripValid(params, strip({ x: 3.5, y: 107.7, w: 1, l: 1 })), true);
 });
 
+test('considers both straight and corner Bowtie mortises when checking strip support', () => {
+  const params = { ...baseParams, splitEnabled: true, jointType: 'bowtie' };
+  const straight = strip({ y: 102.2, w: 10, l: 10 });
+  const corner = strip({ x: 102.2, y: 102.2, w: 4, l: 4 });
+  for (const placement of [straight, corner]) {
+    assert.equal(isStripValid({ ...params, splitEnabled: false }, placement), true);
+    assert.equal(isStripValid(params, placement), false);
+  }
+  assert.equal(isStripValid(params, { ...straight, x: 22 }), true);
+});
+
 test('rejects non-finite or degenerate strip geometry', () => {
   assert.equal(isStripValid(baseParams, strip({ x: Number.NaN })), false);
   assert.equal(isStripValid(baseParams, strip({ w: 0 })), false);

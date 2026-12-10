@@ -153,6 +153,20 @@ test('full-frame blind mounting recesses are closed for both counts and every su
   }
 });
 
+test('blind recesses stay open and watertight across the rounded corner triangulation', () => {
+  const frameParams = params({
+    wPic: 50, lPic: 100, tBorder: 30, cornerRadius: 30,
+    hangerEnabled: true, hangerCount: 2, hangerDiameter: 15
+  });
+  const mesh = generateFrameGeometry(frameParams);
+  const { signedVolume } = assertClosed(mesh, 'rounded frame with two recesses');
+  assert.ok(Math.abs(signedVolume - calculateFrameVolume(frameParams)) < 0.05);
+  for (const x of [-18.4, 18.4]) {
+    assert.equal(containsPointInMesh([x, 65.2, 1.3], mesh.positions), false);
+    assert.equal(containsPointInMesh([x, 65.2, 9.3], mesh.positions), true);
+  }
+});
+
 test('split rails remain closed around all supported joints and hanger seams stay clear', () => {
   for (const jointType of ['half-lap', 'dovetail', 'bowtie']) {
     for (const hangerEnabled of [false, true]) {
@@ -254,6 +268,16 @@ test('split rectangular frames reject rounded corners instead of silently changi
     () => generateSplitFrameParts({ ...DEFAULT_PARAMS, splitEnabled: true, cornerRadius: 8 }),
     /corner radius/i
   );
+});
+
+test('a corner that intersects its lap or dovetail cannot be exported within the length limit', () => {
+  for (const jointType of ['half-lap', 'dovetail']) {
+    const frameParams = params({
+      wPic: 170, lPic: 170, tBorder: 17, sShelf: 81,
+      splitEnabled: true, maxPartLength: 100, jointType
+    });
+    assert.throws(() => generateSplitFrameParts(frameParams), /corners do not fit/i);
+  }
 });
 
 test('split bowtie rails reject seams blocked by hanger clearance and corner joints', () => {

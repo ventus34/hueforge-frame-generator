@@ -130,3 +130,30 @@ test('ordinary half-lap and bowtie seams preserve full-frame occupancy without o
     { point: [87.2, 0.37, 11], expectedInside: false }
   ], 'ordinary bowtie');
 });
+
+test('unequal half-lap segments leave room to assemble wide mitered corners', () => {
+  checkProbes({ wPic: 200, lPic: 200, tBorder: 17, sShelf: 65, maxPartLength: 100 }, [
+    { point: [42.2, -40.3, 1.3], expectedInside: true },
+    { point: [-42.2, 40.3, 7.3], expectedInside: true },
+    { point: [-42.2, -40.3, 1.3], expectedInside: true },
+    { point: [-30.2, -30.3, 1.3], expectedInside: false }
+  ], 'wide support shelf');
+});
+
+test('the exported dovetail has a flared head, a matching socket and clearance', () => {
+  const params = normalizeFrameParams({ ...DEFAULT_PARAMS, splitEnabled: true, jointType: 'dovetail', tBorder: 20 });
+  const [male, female] = generateSplitFrameParts(params).filter(({ name }) => name.startsWith('Top'))
+    .map(({ positions }) => prepareTriangles(positions));
+
+  for (const z of [1.3, 10.1]) {
+    const head = [7, 116.7, z];
+    const outsideNeck = [0.6, 116.7, z];
+    const tipClearance = [8.075, 110.2, z];
+    assert.equal(containsPoint(head, male), true);
+    assert.equal(containsPoint(head, female), false);
+    assert.equal(containsPoint(outsideNeck, male), false);
+    assert.equal(containsPoint(outsideNeck, female), true);
+    assert.equal(containsPoint(tipClearance, male), false);
+    assert.equal(containsPoint(tipClearance, female), false);
+  }
+});

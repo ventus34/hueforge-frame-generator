@@ -46,11 +46,20 @@ export class ProjectImportError extends Error {
 
 export interface StoredProjectResult {
   project: FrameProject;
+  storedText: string | null | undefined;
   recoveryEncountered: boolean;
   recoverySaved: boolean;
   recoveryRaw: string | null;
   recoveryBackup: string | null;
 }
+
+export type ProjectSaveResult =
+  | { kind: 'saved'; text: string }
+  | { kind: 'conflict'; text: string | null }
+  | { kind: 'recovery-blocked' }
+  | { kind: 'unavailable' };
+
+type ProjectStorage = Pick<Storage, 'getItem' | 'setItem'>;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -142,10 +151,21 @@ export function parseProjectText(text: string): FrameProject {
   return parseProject(value);
 }
 
-export function loadProjectFromStorageResult(storage: Pick<Storage, 'getItem' | 'setItem'>, fallback: FrameProject): StoredProjectResult {
+function preserveUnreadableProject(storage: ProjectStorage, text: string): string | null {
+  try {
+    const backup = storage.getItem(PROJECT_RECOVERY_KEY);
+    if (backup !== null) return backup;
+    storage.setItem(PROJECT_RECOVERY_KEY, text);
+    return text;
+  } catch {
+    return null;
+  }
+}
+
+export function loadProjectFromStorageResult(storage: ProjectStorage, fallback: FrameProject): StoredProjectResult {
   try {
     const stored = storage.getItem(PROJECT_STORAGE_KEY);
-    if (!stored) return { project: fallback, recoveryEncountered: false, recoverySaved: false, recoveryRaw: null, recoveryBackup: null };
+    if (stored === null) return { project: fallback, storedText: null, recoveryEncountered: false, recoverySaved: false, recoveryRaw: null, recoveryBackup: null };
     try {
       const project = parseProjectText(stored);
       let recoveryBackup: string | null = null;
@@ -154,39 +174,39 @@ export function loadProjectFromStorageResult(storage: Pick<Storage, 'getItem' | 
       } catch {
         // The saved project still loads if its backup is inaccessible.
       }
-      return { project, recoveryEncountered: false, recoverySaved: false, recoveryRaw: null, recoveryBackup };
+      return { project, storedText: stored, recoveryEncountered: false, recoverySaved: false, recoveryRaw: null, recoveryBackup };
     } catch {
-      let recoverySaved = false;
-      let recoveryBackup: string | null = null;
-      try {
-        recoveryBackup = storage.getItem(PROJECT_RECOVERY_KEY);
-        if (recoveryBackup === stored) {
-          recoverySaved = true;
-        } else if (recoveryBackup === null) {
-          storage.setItem(PROJECT_RECOVERY_KEY, stored);
-          recoveryBackup = stored;
-          recoverySaved = true;
-        }
-      } catch {
-        // Keep the original value in the primary slot until an explicit edit can be saved.
-      }
-      return { project: fallback, recoveryEncountered: true, recoverySaved, recoveryRaw: stored, recoveryBackup };
+      const recoveryBackup = preserveUnreadableProject(storage, stored);
+      return { project: fallback, storedText: stored, recoveryEncountered: true, recoverySaved: recoveryBackup === stored, recoveryRaw: stored, recoveryBackup };
     }
   } catch {
-    return { project: fallback, recoveryEncountered: false, recoverySaved: false, recoveryRaw: null, recoveryBackup: null };
+    return { project: fallback, storedText: undefined, recoveryEncountered: false, recoverySaved: false, recoveryRaw: null, recoveryBackup: null };
   }
 }
 
-export function loadProjectFromStorage(storage: Pick<Storage, 'getItem' | 'setItem'>, fallback: FrameProject): FrameProject {
+export function loadProjectFromStorage(storage: ProjectStorage, fallback: FrameProject): FrameProject {
   return loadProjectFromStorageResult(storage, fallback).project;
 }
 
-export function saveProjectToStorage(storage: Pick<Storage, 'setItem'>, project: FrameProject): boolean {
+export function saveProjectToStorage(
+  storage: ProjectStorage,
+  project: FrameProject,
+  expectedText: string | null | undefined,
+  recoveryRaw: string | null = null
+): ProjectSaveResult {
+  if (expectedText === undefined) return { kind: 'unavailable' };
   try {
-    storage.setItem(PROJECT_STORAGE_KEY, JSON.stringify(project));
-    return true;
+    const text = JSON.stringify(project);
+    const currentText = storage.getItem(PROJECT_STORAGE_KEY);
+    if (currentText === text) return { kind: 'saved', text };
+    if (currentText !== expectedText) return { kind: 'conflict', text: currentText };
+    if (recoveryRaw !== null && currentText === recoveryRaw && preserveUnreadableProject(storage, recoveryRaw) !== recoveryRaw) {
+      return { kind: 'recovery-blocked' };
+    }
+    storage.setItem(PROJECT_STORAGE_KEY, text);
+    return { kind: 'saved', text };
   } catch {
-    return false;
+    return { kind: 'unavailable' };
   }
 }
 

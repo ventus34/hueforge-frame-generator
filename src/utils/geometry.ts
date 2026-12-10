@@ -1,7 +1,7 @@
 import { ShapeUtils } from 'three/src/extras/ShapeUtils.js';
 import { Vector2 } from 'three/src/math/Vector2.js';
-import { getEffectiveFrameDimensions, validateFrameParams } from './params.ts';
-import { getBowtieJointLayout, getBowtieMortiseContour, planSafeSplitBoundaries } from './splitSeams.ts';
+import { getEffectiveFrameDimensions, NO_SAFE_SPLIT, validateFrameParams } from './params.ts';
+import { getBowtieJointLayout, getBowtieMortiseContour, getDovetailContour, getMiterFactor, HALF_LAP_PROJECTION, planSafeSplitBoundaries } from './splitSeams.ts';
 
 export interface FrameParams {
   shape: 'rect' | 'hex';      // Frame shape: 'rect' or 'hex'
@@ -359,7 +359,6 @@ export function generateFrameGeometry(params: FrameParams): {
     sShelf,
     cornerRadius,
     hangerEnabled,
-    hangerSide,
     hangerDiameter
   } = params;
 
@@ -383,23 +382,6 @@ export function generateFrameGeometry(params: FrameParams): {
 
   // Retrieve active hanger hole positions
   const centers = getHangerHoles(params, wOut, lOut, wPocket, lPocket);
-
-  // The selected back-face rail is triangulated around the exact dodecagon
-  // boundaries used by the cylindrical walls. This keeps the opening watertight.
-  const addHangerSegment = (
-    p1: [number, number],
-    p2: [number, number],
-    c1: [number, number],
-    c2: [number, number],
-    _side: 'top' | 'bottom' | 'left' | 'right',
-    zLevel: number,
-    nz: number
-  ) => {
-    const diameter = Math.min(hangerDiameter, tBorder - 2);
-    const contour: [number, number][] = [p2, p1, c1, c2];
-    const holeContours = centers.map(center => getCirclePolygon(center.cx, center.cy, diameter));
-    addPolygonFaceWithHoles(positions, normals, contour, holeContours, zLevel, [0, 0, nz]);
-  };
 
   if (shape === 'hex') {
     // === HEXAGONAL FRAME GENERATION ===
@@ -524,50 +506,11 @@ export function generateFrameGeometry(params: FrameParams): {
     const polyOut = getRoundedRectPolygon(wOut, lOut, cornerRadius, K);
     const N = polyOut.length;
 
-    // Helper to check which side a segment is on
-    const getSegmentSide = (p1: [number, number], p2: [number, number]): 'top' | 'bottom' | 'left' | 'right' | 'other' => {
-      const isTop = Math.abs(p1[1] - lOut / 2) < 1e-4 && Math.abs(p2[1] - lOut / 2) < 1e-4;
-      if (isTop) return 'top';
-      const isBottom = Math.abs(p1[1] - (-lOut / 2)) < 1e-4 && Math.abs(p2[1] - (-lOut / 2)) < 1e-4;
-      if (isBottom) return 'bottom';
-      const isLeft = Math.abs(p1[0] - (-wOut / 2)) < 1e-4 && Math.abs(p2[0] - (-wOut / 2)) < 1e-4;
-      if (isLeft) return 'left';
-      const isRight = Math.abs(p1[0] - wOut / 2) < 1e-4 && Math.abs(p2[0] - wOut / 2) < 1e-4;
-      if (isRight) return 'right';
-      return 'other';
-    };
-
-    // A. Bottom Ring (Z = 0, normal = -Z, outer is rounded, inner hole is sharp rectangle)
-    // Hanger holes open on THIS face (back face = print bed side).
-    for (let i = 0; i < N; i++) {
-      const next = (i + 1) % N;
-      const c1 = getCornerForIndex(i, K, wHole, lHole);
-      const c2 = getCornerForIndex(next, K, wHole, lHole);
-
-      const side = getSegmentSide(polyOut[i], polyOut[next]);
-
-      if (hangerEnabled && side === hangerSide && tBorder > 4 && height > 4) {
-        // Render ring face with hole slots; nz=-1 for bottom face
-        addHangerSegment(polyOut[i], polyOut[next], c1, c2, side, z0, -1);
-      } else if (c1[0] === c2[0] && c1[1] === c2[1]) {
-        addTriangleFace(
-          positions, normals,
-          [polyOut[next][0], polyOut[next][1], z0],
-          [polyOut[i][0], polyOut[i][1], z0],
-          [c1[0], c1[1], z0],
-          [0, 0, -1]
-        );
-      } else {
-        addFace(
-          positions, normals,
-          [polyOut[next][0], polyOut[next][1], z0],
-          [polyOut[i][0], polyOut[i][1], z0],
-          [c1[0], c1[1], z0],
-          [c2[0], c2[1], z0],
-          [0, 0, -1]
-        );
-      }
-    }
+    // Triangulate the whole back face so recesses can cross the boundary between a rail and a corner.
+    const opening: [number, number][] = [[x2, y2], [x3, y2], [x3, y3], [x2, y3]];
+    const diameter = Math.min(hangerDiameter, tBorder - 2);
+    const recesses = centers.map(({ cx, cy }) => getCirclePolygon(cx, cy, diameter));
+    addPolygonFaceWithHoles(positions, normals, polyOut, [opening, ...recesses], z0, [0, 0, -1]);
 
     // B. Top Ring (Z = height, normal = +Z, outer is rounded, inner pocket is sharp rectangle)
     // No hanger holes on the front/top face — they are now on the bottom (A).
@@ -1257,18 +1200,15 @@ function closePlanarBoundaryLoops(
   return { positions: positionsWithCaps, normals: normalsWithCaps };
 }
 
-function segmentJointTypes(params: FrameParams, index: number, count: number, hex = false): [string, string] {
-  const jointType = hex && params.jointType === 'bowtie' ? 'half-lap' : params.jointType;
-  if (hex) {
-    const start = index === 0
-      ? 'miter'
-      : jointType === 'half-lap' ? 'half-lap-female' : 'dovetail-female';
-    const end = index === count - 1
-      ? 'miter'
-      : jointType === 'half-lap' ? 'half-lap-male' : 'dovetail-male';
-    return [start, end];
-  }
+const RECT_RAILS = ['top', 'bottom', 'left', 'right'] as const;
+type RailSide = FrameParams['hangerSide'];
+type RailHanger = { u: number; v: number };
 
+function rectRailLength(side: RailSide, wOut: number, lOut: number): number {
+  return side === 'top' || side === 'bottom' ? wOut : lOut;
+}
+
+function segmentJointTypes(jointType: FrameParams['jointType'], index: number, count: number): [string, string] {
   const start = index === 0
     ? jointType === 'bowtie' ? 'miter-bowtie' : 'miter'
     : jointType === 'half-lap' ? 'half-lap-female'
@@ -1295,68 +1235,23 @@ function generateSafeRailSegments(
   params: FrameParams,
   W: number,
   centers: Array<{ cx: number; cy: number }>,
-  side: 'top' | 'bottom' | 'left' | 'right',
+  side: RailSide,
   wOut: number,
-  lOut: number,
-  hex = false
+  lOut: number
 ): Array<{ positions: number[]; normals: number[] }> {
-  const effectiveJoint = hex && params.jointType === 'bowtie' ? 'half-lap' : params.jointType;
-  const jointAllowance = effectiveJoint === 'half-lap' ? 7.5 : effectiveJoint === 'dovetail' ? 8.25 : 0;
-  const maxNominalSpan = params.maxPartLength - jointAllowance - 0.25;
-  if (maxNominalSpan <= 1) {
-    throw new RangeError('Maximum part length is too small for the selected joint.');
-  }
+  const hangers = side === params.hangerSide ? mapHangerCentersToRail(centers, side, wOut, lOut) : [];
+  const boundaries = planSafeSplitBoundaries(params, length, hangers.map(({ u }) => u));
+  if (!boundaries) throw new RangeError(NO_SAFE_SPLIT);
 
-  const localHangers = params.hangerEnabled && !hex && side === params.hangerSide
-    ? mapHangerCentersToRail(centers, side, wOut, lOut)
-    : [];
-  const hangerRadius = Math.max(0, Math.min(params.hangerDiameter, params.tBorder - 2) / 2);
-  const jointDepth = effectiveJoint === 'half-lap' ? 7.5
-    : effectiveJoint === 'dovetail' ? 8
-      : getBowtieDims(W, params.height).L_bowtie / 2;
-  const seamClearance = hangerRadius + jointDepth + 1;
-  const keepouts = localHangers.map(({ u }) => u);
-  const { cornerClearance, minimumJointSpan } = effectiveJoint === 'bowtie'
-    ? getBowtieJointLayout(W)
-    : { cornerClearance: 0, minimumJointSpan: 0 };
-  let meshes: Array<{ positions: number[]; normals: number[] }> = [];
-  const seamPlan = planSafeSplitBoundaries({
-    length,
-    maxPartLength: params.maxPartLength,
-    maxNominalSpan,
-    keepouts,
-    seamClearance,
-    cornerClearance,
-    minimumJointSpan
-  }, (boundaries) => {
-    const count = boundaries.length - 1;
-    const candidate = [];
-    for (let index = 0; index < count; index++) {
-      const [startJoint, endJoint] = segmentJointTypes(params, index, count, hex);
-      const mesh = generateSegmentMesh(
-        params,
-        W,
-        boundaries[index],
-        boundaries[index + 1],
-        startJoint,
-        endJoint,
-        side,
-        centers,
-        wOut,
-        lOut
-      );
-      if (getSegmentLongitudinalSpan(mesh.positions) > params.maxPartLength + 1e-5) return false;
-      candidate.push(mesh);
-    }
-    meshes = candidate;
-    return true;
+  const count = boundaries.length - 1;
+  return boundaries.slice(0, count).map((start, index) => {
+    const end = boundaries[index + 1];
+    const [startJoint, endJoint] = segmentJointTypes(params.jointType, index, count);
+    const mesh = generateSegmentMesh(params, W, start, end, startJoint, endJoint,
+      hangers.filter(({ u }) => u >= start && u < end));
+    if (getSegmentLongitudinalSpan(mesh.positions) > params.maxPartLength + 1e-5) throw new RangeError(NO_SAFE_SPLIT);
+    return mesh;
   });
-
-  if (seamPlan.boundaries) return meshes;
-  if (seamPlan.hangerAndCornerBlocked) {
-    throw new RangeError('The selected hanger side has no safe split seam between the bowtie corner joints. Increase that frame dimension, reduce hanger diameter or count, or choose a different joint.');
-  }
-  throw new RangeError('Unable to split the frame into parts within the requested maximum length.');
 }
 
 // Generates the geometry for all parts of a split frame
@@ -1386,7 +1281,7 @@ export function generateSplitFrameParts(params: FrameParams): SplitPart[] {
     const parts: SplitPart[] = [];
     const centers = hangerCenters(params);
     const segments = generateSafeRailSegments(
-      L, params, W, centers, 'top', wOut, wOut, true
+      L, params, W, centers, 'top', wOut, wOut
     );
     const N = segments.length;
 
@@ -1471,26 +1366,20 @@ export function generateSplitFrameParts(params: FrameParams): SplitPart[] {
 
   const parts: SplitPart[] = [];
 
-  const sides: Array<{ side: 'top' | 'bottom' | 'left' | 'right'; L: number }> = [
-    { side: 'top', L: wOut },
-    { side: 'bottom', L: wOut },
-    { side: 'left', L: lOut },
-    { side: 'right', L: lOut }
-  ];
-
-  sides.forEach(({ side, L }) => {
+  RECT_RAILS.forEach((side) => {
+    const L = rectRailLength(side, wOut, lOut);
     const segments = generateSafeRailSegments(L, params, W, centers, side, wOut, lOut);
     const N = segments.length;
 
     for (let i = 0; i < N; i++) {
       const segmentMesh = segments[i];
 
-      const globalMesh = transformLocalToGlobal(segmentMesh.positions, segmentMesh.normals, side, L, wOut, lOut);
+      const positions = transformRectRailPositions(segmentMesh.positions, side, wOut, lOut);
 
       // Name parts intuitively
       const sideNameMap = { top: 'Top', bottom: 'Bottom', left: 'Left', right: 'Right' };
       const segmentLabel = N > 1 ? ` - Part ${i + 1}` : '';
-      const orientedMesh = orientTriangleMesh(globalMesh.positions);
+      const orientedMesh = orientTriangleMesh(positions);
       parts.push({
         name: `${sideNameMap[side]}${segmentLabel}`,
         positions: orientedMesh.positions,
@@ -1515,16 +1404,53 @@ function hangerCenters(params: FrameParams) {
 
 function mapHangerCentersToRail(
   centers: Array<{ cx: number; cy: number }>,
-  side: 'top' | 'bottom' | 'left' | 'right',
+  side: RailSide,
   wOut: number,
   lOut: number
-): Array<{ u: number; v: number }> {
+): RailHanger[] {
   return centers.map(({ cx, cy }) => {
     if (side === 'top') return { u: cx + wOut / 2, v: lOut / 2 - cy };
     if (side === 'bottom') return { u: wOut / 2 - cx, v: cy + lOut / 2 };
     if (side === 'left') return { u: cy + lOut / 2, v: cx + wOut / 2 };
     return { u: lOut / 2 - cy, v: wOut / 2 - cx };
   });
+}
+
+/** The actual openings on the bed side of the assembled frame, before inserting keys. */
+export function getBowtieMortiseFootprints(params: FrameParams): [number, number][][] | null {
+  if (!params.splitEnabled || params.shape !== 'rect' || params.jointType !== 'bowtie') return [];
+  if (validateFrameParams(params).length > 0) return null;
+
+  const { outerWidth, outerLength } = getEffectiveFrameDimensions(params);
+  const width = params.tBorder + params.sShelf;
+  const centers = hangerCenters(params);
+  const footprints: [number, number][][] = [];
+  for (const side of RECT_RAILS) {
+    const length = rectRailLength(side, outerWidth, outerLength);
+    const hangers = side === params.hangerSide ? mapHangerCentersToRail(centers, side, outerWidth, outerLength) : [];
+    const boundaries = planSafeSplitBoundaries(params, length, hangers.map(({ u }) => u));
+    if (!boundaries) return null;
+    for (let index = 0; index < boundaries.length; index++) {
+      if (index !== boundaries.length - 1) {
+        footprints.push(getBowtieMortiseContour(width, boundaries[index], 1, index === 0)
+          .map(([u, v]) => rectRailPoint(u, v, side, outerWidth, outerLength)));
+      }
+      if (index !== 0) {
+        footprints.push(getBowtieMortiseContour(width, boundaries[index], -1, index === boundaries.length - 1)
+          .map(([u, v]) => rectRailPoint(u, v, side, outerWidth, outerLength)));
+      }
+    }
+  }
+  return footprints;
+}
+
+function addPrismWalls(positions: number[], normals: number[], contour: [number, number][], low: number, high: number) {
+  for (const [index, [x1, y1]] of contour.entries()) {
+    const [x2, y2] = contour[(index + 1) % contour.length];
+    const length = Math.hypot(x2 - x1, y2 - y1);
+    addFace(positions, normals, [x1, y1, low], [x2, y2, low], [x2, y2, high], [x1, y1, high],
+      [(y2 - y1) / length, (x1 - x2) / length, 0]);
+  }
 }
 
 function generateBowtieSegment(
@@ -1534,7 +1460,7 @@ function generateBowtieSegment(
   u2: number,
   startMiter: boolean,
   endMiter: boolean,
-  hangers: Array<{ u: number; v: number }>
+  hangers: RailHanger[]
 ) {
   type Point2 = [number, number];
   const shelfHeight = params.height - params.dPocket;
@@ -1547,30 +1473,59 @@ function generateBowtieSegment(
   const end = (y: number): Point2 => [u2 - (endMiter ? y : 0), y];
   const railContour = (low: number, high: number): Point2[] => [start(low), end(low), end(high), start(high)];
 
-  const addWalls = (contour: Point2[], low: number, high: number) => {
-    for (const [index, [x1, y1]] of contour.entries()) {
-      const [x2, y2] = contour[(index + 1) % contour.length];
-      const length = Math.hypot(x2 - x1, y2 - y1);
-      addFace(positions, normals, [x1, y1, low], [x2, y2, low], [x2, y2, high], [x1, y1, high],
-        [(y2 - y1) / length, (x1 - x2) / length, 0]);
-    }
-  };
-
   const startPocket = getBowtieMortiseContour(width, u1, 1, startMiter);
   const endPocket = getBowtieMortiseContour(width, u2, -1, endMiter);
   const bedContour = [start(0), end(0), ...endPocket, end(width), start(width), ...startPocket.toReversed()];
   const boreContours = hangers.map(({ u, v }) => getCirclePolygon(u, v, diameter));
   addPolygonFaceWithHoles(positions, normals, bedContour, boreContours, 0, [0, 0, -1]);
-  addWalls(bedContour, 0, dBowtie);
+  addPrismWalls(positions, normals, bedContour, 0, dBowtie);
   addPolygonFaceWithHoles(positions, normals, startPocket, [], dBowtie, [0, 0, -1]);
   addPolygonFaceWithHoles(positions, normals, endPocket, [], dBowtie, [0, 0, -1]);
-  addWalls(railContour(0, width), dBowtie, shelfHeight);
+  addPrismWalls(positions, normals, railContour(0, width), dBowtie, shelfHeight);
   addPolygonFaceWithHoles(positions, normals, railContour(params.tBorder, width), [], shelfHeight, [0, 0, 1]);
-  addWalls(railContour(0, params.tBorder), shelfHeight, params.height);
+  addPrismWalls(positions, normals, railContour(0, params.tBorder), shelfHeight, params.height);
   addPolygonFaceWithHoles(positions, normals, railContour(0, params.tBorder), [], params.height, [0, 0, 1]);
 
   for (const { u, v } of hangers) {
     addCylindricalHole(positions, normals, u, v, diameter, Math.min(params.height - 2, 8), 0, true);
+  }
+  return conformTriangleMesh(positions, normals);
+}
+
+function generateDovetailSegment(
+  params: FrameParams,
+  width: number,
+  u1: number,
+  u2: number,
+  startMiter: boolean,
+  endMiter: boolean,
+  hangers: RailHanger[]
+) {
+  type Point2 = [number, number];
+  const { tBorder, height } = params;
+  const shelfHeight = height - params.dPocket;
+  const miter = getMiterFactor(params.shape);
+  const start = startMiter ? [[u1, 0], [u1 + tBorder * miter, tBorder]] as Point2[] : getDovetailContour(tBorder, u1, true);
+  const end = endMiter ? [[u2, 0], [u2 - tBorder * miter, tBorder]] as Point2[] : getDovetailContour(tBorder, u2, false);
+  const startBorder = start[start.length - 1];
+  const endBorder = end[end.length - 1];
+  const startShelf: Point2 = [startBorder[0] + (startMiter ? (width - tBorder) * miter : 0), width];
+  const endShelf: Point2 = [endBorder[0] - (endMiter ? (width - tBorder) * miter : 0), width];
+  const upperContour = [start[0], ...end, ...start.slice(1).reverse()];
+  const lowerContour = [start[0], ...end, endShelf, startShelf, ...start.slice(1).reverse()];
+  const shelfContour = [startBorder, endBorder, endShelf, startShelf];
+  const diameter = Math.min(params.hangerDiameter, tBorder - 2);
+  const recesses = hangers.map(({ u, v }) => getCirclePolygon(u, v, diameter));
+  const positions: number[] = [];
+  const normals: number[] = [];
+
+  addPolygonFaceWithHoles(positions, normals, lowerContour, recesses, 0, [0, 0, -1]);
+  addPrismWalls(positions, normals, lowerContour, 0, shelfHeight);
+  addPolygonFaceWithHoles(positions, normals, shelfContour, [], shelfHeight, [0, 0, 1]);
+  addPrismWalls(positions, normals, upperContour, shelfHeight, height);
+  addPolygonFaceWithHoles(positions, normals, upperContour, [], height, [0, 0, 1]);
+  for (const { u, v } of hangers) {
+    addCylindricalHole(positions, normals, u, v, diameter, Math.min(height - 2, 8), 0, true);
   }
   return conformTriangleMesh(positions, normals);
 }
@@ -1583,41 +1538,26 @@ function generateSegmentMesh(
   u2: number,
   startJoint: string,
   endJoint: string,
-  side: 'top' | 'bottom' | 'left' | 'right',
-  centers: Array<{ cx: number; cy: number }>,
-  wOut: number,
-  lOut: number
+  segmentHangers: RailHanger[]
 ): { positions: number[]; normals: number[] } {
+  if (params.jointType === 'bowtie') {
+    return generateBowtieSegment(params, W, u1, u2, startJoint === 'miter-bowtie', endJoint === 'miter-bowtie', segmentHangers);
+  }
+  if (params.jointType === 'dovetail') {
+    return generateDovetailSegment(params, W, u1, u2, startJoint === 'miter', endJoint === 'miter', segmentHangers);
+  }
+
   const positions: number[] = [];
   const normals: number[] = [];
 
   const H = params.height;
   const hShelf = Math.max(0.2, params.height - params.dPocket);
-  const halfLapHeight = params.jointType === 'half-lap' && hShelf <= H / 2
+  const halfLapHeight = hShelf <= H / 2
     ? Math.max(0.5, hShelf - 0.5)
     : H / 2;
-  const profileMidHeight = params.jointType === 'half-lap'
-    ? halfLapHeight
-    : Math.min(H / 2, hShelf);
   const tBorder = params.tBorder;
-  const L_lap = 15;
-  const L_dove = 8;
   const hangerDiameter = Math.min(params.hangerDiameter, tBorder - 2);
-  const localHangers = params.hangerEnabled && side === params.hangerSide
-    ? mapHangerCentersToRail(centers, side, wOut, lOut).filter(({ u, v }) => (
-      u >= u1 && u <= u2 && v >= hangerDiameter / 2 && v <= tBorder - hangerDiameter / 2
-    ))
-    : [];
-  const segmentHangers = localHangers.filter(({ u }) => u >= u1 && u < u2);
-
-  if (params.jointType === 'bowtie') {
-    return generateBowtieSegment(params, W, u1, u2, startJoint === 'miter-bowtie', endJoint === 'miter-bowtie', segmentHangers);
-  }
-
-  const wD = Math.min(16, W - 2);
-  const wN = wD / 2;
-
-  const miterFactor = params.shape === 'hex' ? 1.0 / Math.sqrt(3) : 1.0;
+  const miterFactor = getMiterFactor(params.shape);
 
   // Helper to get offset U based on joint type
   const getOffsetU = (uVal: number, y: number, joint: string, isEnd: boolean, isTopHalf: boolean): number => {
@@ -1626,34 +1566,17 @@ function generateSegmentMesh(
     }
     if (joint === 'half-lap-female') {
       if (!isEnd) {
-        return isTopHalf ? (uVal + L_lap / 2) : (uVal - L_lap / 2);
+        return isTopHalf ? (uVal + HALF_LAP_PROJECTION) : (uVal - HALF_LAP_PROJECTION);
       } else {
-        return isTopHalf ? (uVal - L_lap / 2) : (uVal + L_lap / 2);
+        return isTopHalf ? (uVal - HALF_LAP_PROJECTION) : (uVal + HALF_LAP_PROJECTION);
       }
     }
     if (joint === 'half-lap-male') {
       if (!isEnd) {
-        return isTopHalf ? (uVal - L_lap / 2) : (uVal + L_lap / 2);
+        return isTopHalf ? (uVal - HALF_LAP_PROJECTION) : (uVal + HALF_LAP_PROJECTION);
       } else {
-        return isTopHalf ? (uVal + L_lap / 2) : (uVal - L_lap / 2);
+        return isTopHalf ? (uVal + HALF_LAP_PROJECTION) : (uVal - HALF_LAP_PROJECTION);
       }
-    }
-    if (joint === 'dovetail-female') {
-      const yc = W / 2;
-      const dy = Math.abs(y - yc);
-      let offset = 0;
-      if (dy <= wN / 2) offset = L_dove;
-      else if (dy < wD / 2) offset = L_dove * (wD / 2 - dy) / (wD / 2 - wN / 2);
-      const clearance = 0.15;
-      return isEnd ? (uVal - (offset - clearance)) : (uVal + (offset + clearance));
-    }
-    if (joint === 'dovetail-male') {
-      const yc = W / 2;
-      const dy = Math.abs(y - yc);
-      let offset = 0;
-      if (dy <= wN / 2) offset = L_dove;
-      else if (dy < wD / 2) offset = L_dove * (wD / 2 - dy) / (wD / 2 - wN / 2);
-      return isEnd ? (uVal + offset) : (uVal - offset);
     }
     return uVal;
   };
@@ -1717,14 +1640,13 @@ function generateSegmentMesh(
   // Duplicate the middle row to model the two sides of a half-lap step.
   const getProfilePoints = (uVal: number, joint: string, isEnd: boolean) => {
     const yArr = [0, tBorder, W];
-    const zArr = [0, profileMidHeight, profileMidHeight, hShelf, H];
+    const zArr = [0, halfLapHeight, halfLapHeight, hShelf, H];
     const pts: Array<Array<[number, number, number]>> = []; // [col][row]
     for (let c = 0; c < 3; c++) {
       pts[c] = [];
       const y = yArr[c];
       for (let r = 0; r < 5; r++) {
         let z = zArr[r];
-        if (c === 0 && r === 3) z = Math.max(hShelf, profileMidHeight);
         if (c === 2 && r === 4) z = hShelf; // clamp top row for inner hole to shelf height
         // Rows 0 and 1 are below the step. Rows 2 to 4 are above it.
         const isTopHalf = r >= 2;
@@ -1744,7 +1666,7 @@ function generateSegmentMesh(
     const n = isEnd ? [1, 0, 0] as [number, number, number] : [-1, 0, 0] as [number, number, number];
 
     const addCapQ = (q: Array<[number, number, number]>) => {
-      const actNorm = (joint === 'miter' || joint.includes('dovetail'))
+      const actNorm = joint === 'miter'
         ? getNormalFromPoints(q[0], q[1], q[2], !flip)
         : n;
       if (flip) {
@@ -1781,7 +1703,7 @@ function generateSegmentMesh(
     const isTopHalf = r1 >= 2 && r2 >= 2;
 
     if (startJoint.startsWith('half-lap-') && isBottomHalf) {
-      const uSplit = u1 + L_lap / 2;
+      const uSplit = u1 + HALF_LAP_PROJECTION;
       if (uStart < uEnd && uSplit > uStart && uSplit < uEnd) {
         splits.push({ uAtY: () => uSplit });
       } else if (uStart > uEnd && uSplit < uStart && uSplit > uEnd) {
@@ -1790,7 +1712,7 @@ function generateSegmentMesh(
     }
 
     if (endJoint.startsWith('half-lap-') && isTopHalf) {
-      const uSplit = u2 - L_lap / 2;
+      const uSplit = u2 - HALF_LAP_PROJECTION;
       if (uStart < uEnd && uSplit > uStart && uSplit < uEnd) {
         splits.push({ uAtY: () => uSplit });
       } else if (uStart > uEnd && uSplit < uStart && uSplit > uEnd) {
@@ -1882,8 +1804,8 @@ function generateSegmentMesh(
 
   if (startJoint.startsWith('half-lap-')) {
     const isFemale = startJoint === 'half-lap-female';
-    const uBottom = isFemale ? (u1 - L_lap / 2) : (u1 + L_lap / 2);
-    const uTop = isFemale ? (u1 + L_lap / 2) : (u1 - L_lap / 2);
+    const uBottom = isFemale ? (u1 - HALF_LAP_PROJECTION) : (u1 + HALF_LAP_PROJECTION);
+    const uTop = isFemale ? (u1 + HALF_LAP_PROJECTION) : (u1 - HALF_LAP_PROJECTION);
     if (isFemale) {
       addStepFace(uBottom, uTop, true);
     } else {
@@ -1893,8 +1815,8 @@ function generateSegmentMesh(
 
   if (endJoint.startsWith('half-lap-')) {
     const isFemale = endJoint === 'half-lap-female';
-    const uBottom = isFemale ? (u2 - L_lap / 2) : (u2 + L_lap / 2);
-    const uTop = isFemale ? (u2 + L_lap / 2) : (u2 - L_lap / 2);
+    const uBottom = isFemale ? (u2 - HALF_LAP_PROJECTION) : (u2 + HALF_LAP_PROJECTION);
+    const uTop = isFemale ? (u2 + HALF_LAP_PROJECTION) : (u2 - HALF_LAP_PROJECTION);
     if (isFemale) {
       addStepFace(uBottom, uTop, true);
     } else {
@@ -1915,58 +1837,26 @@ function generateSegmentMesh(
   return conformTriangleMesh(closedMesh.positions, closedMesh.normals);
 }
 
-// Map local segment positions & normals to global coordinates
-function transformLocalToGlobal(
-  localPos: number[],
-  localNorm: number[],
-  side: 'top' | 'bottom' | 'left' | 'right',
-  L: number,
-  wOut: number,
-  lOut: number
-): { positions: Float32Array; normals: Float32Array } {
-  const positions = new Float32Array(localPos.length);
-  const normals = new Float32Array(localNorm.length);
-  
-  const tx = (u: number, v: number, z: number, nu: number, nv: number, nz: number) => {
-    if (side === 'top') {
-      return [u - L / 2, lOut / 2 - v, z, nu, -nv, nz];
+function rectRailPoint(u: number, v: number, side: RailSide, wOut: number, lOut: number): [number, number] {
+  if (side === 'top') return [u - wOut / 2, lOut / 2 - v];
+  if (side === 'bottom') return [wOut / 2 - u, -lOut / 2 + v];
+  if (side === 'left') return [-wOut / 2 + v, u - lOut / 2];
+  return [wOut / 2 - v, lOut / 2 - u];
+}
+
+function transformRectRailPositions(localPositions: number[], side: RailSide, wOut: number, lOut: number): Float32Array {
+  const positions = new Float32Array(localPositions.length);
+  // Each mapping reflects XY. Swapping the second and third vertices preserves winding.
+  const vertexOffsets = [0, 6, 3];
+  for (let offset = 0; offset < localPositions.length; offset += 9) {
+    for (const [vertex, relativeOffset] of vertexOffsets.entries()) {
+      const source = offset + relativeOffset;
+      const target = offset + vertex * 3;
+      const [x, y] = rectRailPoint(localPositions[source], localPositions[source + 1], side, wOut, lOut);
+      positions[target] = x;
+      positions[target + 1] = y;
+      positions[target + 2] = localPositions[source + 2];
     }
-    if (side === 'bottom') {
-      return [L / 2 - u, -lOut / 2 + v, z, -nu, nv, nz];
-    }
-    if (side === 'left') {
-      return [-wOut / 2 + v, u - L / 2, z, nv, nu, nz];
-    }
-    return [wOut / 2 - v, L / 2 - u, z, -nv, -nu, nz];
-  };
-
-  for (let i = 0; i < localPos.length; i += 9) {
-    const pt0 = tx(localPos[i], localPos[i+1], localPos[i+2], localNorm[i], localNorm[i+1], localNorm[i+2]);
-    const pt1 = tx(localPos[i+3], localPos[i+4], localPos[i+5], localNorm[i+3], localNorm[i+4], localNorm[i+5]);
-    const pt2 = tx(localPos[i+6], localPos[i+7], localPos[i+8], localNorm[i+6], localNorm[i+7], localNorm[i+8]);
-
-    // Flip winding (swap pt1 and pt2) to correct for the transformation reflection (det = -1)
-    positions[i] = pt0[0];
-    positions[i+1] = pt0[1];
-    positions[i+2] = pt0[2];
-    normals[i] = pt0[3];
-    normals[i+1] = pt0[4];
-    normals[i+2] = pt0[5];
-
-    positions[i+3] = pt2[0];
-    positions[i+4] = pt2[1];
-    positions[i+5] = pt2[2];
-    normals[i+3] = pt2[3];
-    normals[i+4] = pt2[4];
-    normals[i+5] = pt2[5];
-
-    positions[i+6] = pt1[0];
-    positions[i+7] = pt1[1];
-    positions[i+8] = pt1[2];
-    normals[i+6] = pt1[3];
-    normals[i+7] = pt1[4];
-    normals[i+8] = pt1[5];
   }
-  
-  return { positions, normals };
+  return positions;
 }

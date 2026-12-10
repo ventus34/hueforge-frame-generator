@@ -1,11 +1,11 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, SetStateAction } from 'react';
 import { ControlPanel } from './components/ControlPanel';
 import { MountingPlanner } from './components/MountingPlanner';
 import type { Strip } from './components/MountingPlanner';
 import { calculateFrameVolume, generateBowtieKeyGeometry } from './utils/geometry';
 import type { FrameParams } from './utils/geometry';
-import { BOWTIE_BORE_COLLISION, DEFAULT_PARAMS, SPLIT_CORNER_TOO_LONG } from './utils/params';
+import { BOWTIE_BORE_COLLISION, DEFAULT_PARAMS, NO_SAFE_HANGER_SEAM, NO_SAFE_SPLIT, SPLIT_CORNER_TOO_LONG } from './utils/params';
 import { useFrameModel } from './utils/useFrameModel';
 import { downloadSTL, exportBinarySTL } from './utils/stlExporter';
 import { TRANSLATIONS } from './utils/translations';
@@ -14,8 +14,8 @@ import { getPartBedFit, PRINTER_PROFILES } from './utils/printerProfiles';
 import type { FootprintFit } from './utils/printerProfiles';
 import { downloadZip } from './utils/zipExporter';
 import type { ZipEntry } from './utils/zipExporter';
-import { loadProjectFromStorageResult, MAX_PROJECT_FILE_BYTES, parseProjectText, PROJECT_SCHEMA_VERSION, saveProjectToStorage } from './utils/projectPersistence';
-import type { FrameProject, ProjectStrip, StoredProjectResult } from './utils/projectPersistence';
+import { loadProjectFromStorageResult, MAX_PROJECT_FILE_BYTES, parseProjectText, PROJECT_SCHEMA_VERSION, PROJECT_STORAGE_KEY, saveProjectToStorage } from './utils/projectPersistence';
+import type { FrameProject, ProjectSaveResult, ProjectStrip, StoredProjectResult } from './utils/projectPersistence';
 import { bowtieKeyQuantityForClosedFrame, createBowtieKeyManifestEntry } from './utils/assemblyManifest';
 
 const ThreePreview = lazy(() => import('./components/ThreePreview').then((module) => ({ default: module.ThreePreview })));
@@ -32,8 +32,10 @@ const UI_TEXT = {
   en: {
     projectTitle: 'Project', saveProject: 'Export project JSON', importProject: 'Import project JSON',
     downloadRecovery: 'Download preserved backup', downloadCurrentRecovery: 'Download current unreadable project',
-    saved: 'Project saved on this device', backupKept: ' A copy of the unreadable previous project was kept.', recoveryNeedsDownload: 'The previous project could not be read or backed up. It has not been overwritten; export the current project JSON after reviewing it.',
-    imported: 'Project imported and saved', exported: 'Project JSON downloaded', importFailed: 'Could not import project:',
+    saved: 'Project saved on this device', backupKept: 'A copy of the unreadable previous project was kept.', recoveryNeedsDownload: 'The previous project could not be backed up. Download it before replacing the saved project.',
+    storageConflict: 'The saved project changed in another tab. Export your edits from this tab or explicitly replace the saved project.',
+    replaceSaved: 'Replace saved project', confirmReplace: 'Replace the project saved in this browser with the project in this tab?',
+    imported: 'Project imported', exported: 'Project JSON downloaded', importFailed: 'Could not import project:',
     storageFailed: 'Browser storage is unavailable; download a project file to keep a copy.',
     fileTooLarge: `Project file must be at most ${MAX_PROJECT_FILE_BYTES.toLocaleString()} bytes.`,
     printer: 'Printer bed', custom: 'Custom bed', bedX: 'Bed X (mm)', bedY: 'Bed Y (mm)', loadingPreview: 'Loading 3D preview…',
@@ -42,6 +44,8 @@ const UI_TEXT = {
     noBowtieSeam: 'The selected hanger side has no safe split seam between the bowtie corner joints. Increase that frame dimension, reduce hanger diameter or count, or choose a different joint.',
     bowtieBoreCollision: BOWTIE_BORE_COLLISION,
     splitCornerTooLong: SPLIT_CORNER_TOO_LONG,
+    noSafeSplit: NO_SAFE_SPLIT,
+    noSafeHangerSeam: NO_SAFE_HANGER_SEAM,
     fit: 'Bed fit', fittingParts: 'parts fit', allFit: 'All parts fit in the selected bed.',
     someDoNotFit: 'Some parts do not fit in the selected bed, even after a 90° rotation.',
     tooLarge: 'Does not fit',
@@ -56,8 +60,10 @@ const UI_TEXT = {
   pl: {
     projectTitle: 'Projekt', saveProject: 'Eksportuj projekt JSON', importProject: 'Importuj projekt JSON',
     downloadRecovery: 'Pobierz zachowaną kopię', downloadCurrentRecovery: 'Pobierz bieżący nieczytelny projekt',
-    saved: 'Projekt zapisany na tym urządzeniu', backupKept: ' Zachowano kopię nieczytelnego poprzedniego projektu.', recoveryNeedsDownload: 'Nie udało się odczytać ani skopiować poprzedniego projektu. Nie został nadpisany; po sprawdzeniu pobierz bieżący projekt JSON.',
-    imported: 'Zaimportowano i zapisano projekt', exported: 'Pobrano plik projektu JSON', importFailed: 'Nie udało się zaimportować projektu:',
+    saved: 'Projekt zapisany na tym urządzeniu', backupKept: 'Zachowano kopię nieczytelnego poprzedniego projektu.', recoveryNeedsDownload: 'Nie udało się skopiować poprzedniego projektu. Pobierz go przed zastąpieniem zapisanej wersji.',
+    storageConflict: 'Zapisany projekt zmienił się w innej karcie. Wyeksportuj zmiany z tej karty albo świadomie zastąp zapisany projekt.',
+    replaceSaved: 'Zastąp zapisany projekt', confirmReplace: 'Zastąpić projekt zapisany w tej przeglądarce projektem z bieżącej karty?',
+    imported: 'Zaimportowano projekt', exported: 'Pobrano plik projektu JSON', importFailed: 'Nie udało się zaimportować projektu:',
     storageFailed: 'Pamięć przeglądarki jest niedostępna; pobierz plik projektu, aby zachować kopię.',
     fileTooLarge: `Plik projektu może mieć maksymalnie ${MAX_PROJECT_FILE_BYTES.toLocaleString()} bajtów.`,
     printer: 'Stół drukarki', custom: 'Własny stół', bedX: 'Stół X (mm)', bedY: 'Stół Y (mm)', loadingPreview: 'Ładowanie podglądu 3D…',
@@ -66,6 +72,8 @@ const UI_TEXT = {
     noBowtieSeam: 'Po tej stronie ramki nie ma bezpiecznego miejsca podziału między narożnymi złączami motylkowymi. Zwiększ jej wymiar, zmniejsz średnicę lub liczbę otworów albo wybierz inne złącze.',
     bowtieBoreCollision: 'Otwór montażowy nachodzi na gniazdo klucza motylkowego w narożniku. Zmniejsz średnicę lub liczbę otworów, wydłuż ten bok albo wybierz inne złącze.',
     splitCornerTooLong: 'Narożniki przekraczają maksymalną długość części. Zwiększ limit albo zmniejsz grubość obramowania lub szerokość podparcia.',
+    noSafeSplit: 'Nie można podzielić boków w ramach limitu długości części. Zwiększ limit albo zmniejsz grubość obramowania lub szerokość podparcia.',
+    noSafeHangerSeam: 'Brakuje miejsca na podział poza otworami montażowymi. Zwiększ limit długości części albo zmień ustawienia otworów.',
     fit: 'Mieści się na stole', fittingParts: 'części pasuje', allFit: 'Wszystkie części mieszczą się na wybranym stole.',
     someDoNotFit: 'Niektóre części nie mieszczą się na wybranym stole nawet po obrocie o 90°.',
     tooLarge: 'Nie mieści się',
@@ -97,7 +105,7 @@ function readInitialProject(): StoredProjectResult {
   try {
     return loadProjectFromStorageResult(window.localStorage, fallback);
   } catch {
-    return { project: fallback, recoveryEncountered: false, recoverySaved: false, recoveryRaw: null, recoveryBackup: null };
+    return { project: fallback, storedText: undefined, recoveryEncountered: false, recoverySaved: false, recoveryRaw: null, recoveryBackup: null };
   }
 }
 
@@ -119,7 +127,13 @@ function safeFilePart(value: string): string {
 function App() {
   const [initialLoad] = useState<StoredProjectResult>(readInitialProject);
   const [project, setProject] = useState<FrameProject>(() => initialLoad.project);
-  const [allowAutosave, setAllowAutosave] = useState(() => !initialLoad.recoveryEncountered || initialLoad.recoverySaved);
+  const [saveResult, setSaveResult] = useState<ProjectSaveResult | null>(() => {
+    if (initialLoad.storedText === undefined) return { kind: 'unavailable' };
+    if (initialLoad.recoveryEncountered && !initialLoad.recoverySaved) return { kind: 'recovery-blocked' };
+    return null;
+  });
+  const storedText = useRef(initialLoad.storedText);
+  const lastSavedProject = useRef(initialLoad.project);
   const [projectStatus, setProjectStatus] = useState('');
   const [projectStatusIsError, setProjectStatusIsError] = useState(false);
   const [activeStripId, setActiveStripId] = useState<string | null>(null);
@@ -131,41 +145,81 @@ function App() {
   const { params, materialColor, showGrid, activeTab, lang } = project;
   const t = TRANSLATIONS[lang];
   const ui = UI_TEXT[lang];
-  const statusText = !allowAutosave && initialLoad.recoveryEncountered ? ui.recoveryNeedsDownload : projectStatus;
-  const statusIsError = (!allowAutosave && initialLoad.recoveryEncountered) || projectStatusIsError;
+  const storageError = saveResult?.kind === 'conflict' ? ui.storageConflict
+    : saveResult?.kind === 'recovery-blocked' ? ui.recoveryNeedsDownload
+      : saveResult?.kind === 'unavailable' ? ui.storageFailed : '';
+  const statusText = (projectStatusIsError && projectStatus) || storageError || projectStatus
+    || (saveResult?.kind === 'saved' ? ui.saved : initialLoad.recoverySaved ? ui.backupKept : '');
+  const statusIsError = Boolean(storageError) || projectStatusIsError;
 
   useEffect(() => {
     document.documentElement.lang = lang;
   }, [lang]);
 
-  useEffect(() => {
-    if (!allowAutosave) return;
-    const save = () => {
-      try {
-        return saveProjectToStorage(window.localStorage, project);
-      } catch {
-        return false;
+  const persistProject = useCallback((replacement?: { expectedText: string | null | undefined }) => {
+    if (!replacement && lastSavedProject.current === project) return;
+    try {
+      const result = saveProjectToStorage(
+        window.localStorage,
+        project,
+        replacement ? replacement.expectedText : storedText.current,
+        replacement ? null : initialLoad.recoveryRaw
+      );
+      if (result.kind === 'saved') {
+        storedText.current = result.text;
+        lastSavedProject.current = project;
+      }
+      setSaveResult(result);
+    } catch {
+      setSaveResult({ kind: 'unavailable' });
+    }
+  }, [initialLoad.recoveryRaw, project]);
+
+  useLayoutEffect(() => {
+    if (lastSavedProject.current === project) return;
+    let active = true;
+    let requested = false;
+    let write: (() => void) | null = null;
+    let release: (() => void) | undefined;
+    const prepareWrite = () => {
+      if (!active) return;
+      write = () => {
+        write = null;
+        persistProject();
+        release?.();
+      };
+      if (requested) {
+        write();
+      } else if (navigator.locks) {
+        return new Promise<void>((resolve) => { release = resolve; });
       }
     };
-    let pending = true;
-    const timeout = window.setTimeout(() => {
-      pending = false;
-      const saved = save();
-      setProjectStatus(saved ? `${ui.saved}${initialLoad.recoveryEncountered && initialLoad.recoverySaved ? ui.backupKept : ''}` : ui.storageFailed);
-      setProjectStatusIsError(!saved);
-    }, 250);
+    // Acquire the lock before the debounce expires so pagehide can flush synchronously.
+    if (navigator.locks) {
+      void navigator.locks.request(PROJECT_STORAGE_KEY, prepareWrite).catch(() => {
+        if (active) setSaveResult({ kind: 'unavailable' });
+      });
+    } else {
+      prepareWrite();
+    }
     const flush = () => {
-      if (!pending) return;
-      window.clearTimeout(timeout);
-      pending = false;
-      save();
+      requested = true;
+      write?.();
+    };
+    const timeout = window.setTimeout(flush, 250);
+    const flushWhenHidden = () => {
+      if (document.visibilityState === 'hidden') flush();
     };
     window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', flushWhenHidden);
     return () => {
+      active = false;
+      release?.();
       window.clearTimeout(timeout);
       window.removeEventListener('pagehide', flush);
+      document.removeEventListener('visibilitychange', flushWhenHidden);
     };
-  }, [allowAutosave, initialLoad.recoveryEncountered, initialLoad.recoverySaved, project, ui.backupKept, ui.saved, ui.storageFailed]);
+  }, [persistProject, project]);
 
   const completed = useFrameModel(params);
   const model = completed?.params === params ? completed.model : null;
@@ -174,6 +228,8 @@ function App() {
   const localizeModelError = (error: string) => {
     if (error === BOWTIE_BORE_COLLISION) return ui.bowtieBoreCollision;
     if (error === SPLIT_CORNER_TOO_LONG) return ui.splitCornerTooLong;
+    if (error === NO_SAFE_SPLIT) return ui.noSafeSplit;
+    if (error === NO_SAFE_HANGER_SEAM) return ui.noSafeHangerSeam;
     if (error.startsWith('The selected hanger side has no safe split seam')) return ui.noBowtieSeam;
     return error;
   };
@@ -193,7 +249,8 @@ function App() {
   }, [bedSize, model, params.shape]);
 
   const changeProject = (updater: SetStateAction<FrameProject>) => {
-    setAllowAutosave(true);
+    setProjectStatus('');
+    setProjectStatusIsError(false);
     setProject(updater);
   };
   const setParams = (newParams: FrameParams) => changeProject((current) => ({ ...current, params: newParams }));
@@ -301,12 +358,22 @@ function App() {
   };
 
   const exportRecoveryBackup = (raw: string, filename: string, label: string) => {
-    if (!raw) {
-      return;
-    }
     downloadText(raw, filename, 'application/json');
     setProjectStatus(label);
     setProjectStatusIsError(false);
+  };
+
+  const replaceSavedProject = () => {
+    if (!window.confirm(ui.confirmReplace)) return;
+    setProjectStatus('');
+    setProjectStatusIsError(false);
+    const expectedText = saveResult?.kind === 'conflict' ? saveResult.text : storedText.current;
+    const write = () => persistProject({ expectedText });
+    if (navigator.locks) {
+      void navigator.locks.request(PROJECT_STORAGE_KEY, write).catch(() => setSaveResult({ kind: 'unavailable' }));
+    } else {
+      write();
+    }
   };
 
   const importProject = async (file: File | undefined) => {
@@ -504,8 +571,11 @@ function App() {
           <strong>{ui.projectTitle}</strong>
           <button className="preset-btn" onClick={exportProject}>{ui.saveProject}</button>
           <button className="preset-btn" onClick={() => importInputRef.current?.click()}>{ui.importProject}</button>
-          {initialLoad.recoveryBackup && <button className="preset-btn" onClick={() => exportRecoveryBackup(initialLoad.recoveryBackup!, 'framegen-recovery.json', ui.downloadRecovery)}>{ui.downloadRecovery}</button>}
-          {initialLoad.recoveryRaw && (!initialLoad.recoverySaved || initialLoad.recoveryBackup !== initialLoad.recoveryRaw) && <button className="preset-btn" onClick={() => exportRecoveryBackup(initialLoad.recoveryRaw!, 'framegen-recovery-current.json', ui.downloadCurrentRecovery)}>{ui.downloadCurrentRecovery}</button>}
+          {initialLoad.recoveryBackup !== null && <button className="preset-btn" onClick={() => exportRecoveryBackup(initialLoad.recoveryBackup!, 'framegen-recovery.json', ui.downloadRecovery)}>{ui.downloadRecovery}</button>}
+          {initialLoad.recoveryRaw !== null && !initialLoad.recoverySaved && <button className="preset-btn" onClick={() => exportRecoveryBackup(initialLoad.recoveryRaw!, 'framegen-recovery-current.json', ui.downloadCurrentRecovery)}>{ui.downloadCurrentRecovery}</button>}
+          {(saveResult?.kind === 'conflict' || saveResult?.kind === 'recovery-blocked') && (
+            <button type="button" className="preset-btn" onClick={replaceSavedProject}>{ui.replaceSaved}</button>
+          )}
           <input
             ref={importInputRef}
             type="file"
